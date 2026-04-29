@@ -1,0 +1,35 @@
+<?xml version="1.0"?>
+<package format="3">
+  <name>gicp_slam</name>
+  <version>0.1.0</version>
+  <description>GICP based SLAM targeting multi-plane lidar.</description>
+
+  <maintainer email="marcalban@hatchbed.com">Marc Alban</maintainer>
+  <license>BSD</license>
+
+  <buildtool_depend>ament_cmake</buildtool_depend>
+
+  <depend>boost</depend>
+  <depend>eigen</depend>
+  <depend>geometry_msgs</depend>
+  <depend>hdf5</depend>
+  <depend>hatchbed_common</depend>
+  <depend>libceres-dev</depend>
+  <depend>libtbb-dev</depend>
+  <depend>nav_msgs</depend>
+  <depend>rclcpp</depend>
+  <depend>rclcpp_components</depend>
+  <depend>sensor_msgs</depend>
+  <depend>small_gicp_vendor</depend>
+  <depend>std_srvs</depend>
+  <depend>tf2_eigen</depend>
+  <depend>tf2_ros</depend>
+  <depend>visualization_msgs</depend>
+
+  <test_depend>ament_lint_auto</test_depend>
+  <test_depend>ament_lint_common</test_depend>
+
+  <export>
+    <build_type>ament_cmake</build_type>
+  </export>
+</package>

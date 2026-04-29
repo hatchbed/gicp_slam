@@ -1,0 +1,409 @@
+// Copyright 2026 Hatchbed L.L.C.
+//
+// Redistribution and use in source and binary forms, with or without
+// modification, are permitted provided that the following conditions are met:
+//
+//    * Redistributions of source code must retain the above copyright
+//      notice, this list of conditions and the following disclaimer.
+//
+//    * Redistributions in binary form must reproduce the above copyright
+//      notice, this list of conditions and the following disclaimer in the
+//      documentation and/or other materials provided with the distribution.
+//
+//    * Neither the name of the copyright holder nor the names of its
+//      contributors may be used to endorse or promote products derived from
+//      this software without specific prior written permission.
+//
+// THIS SOFTWARE IS PROVIDED BY THE COPYRIGHT HOLDERS AND CONTRIBUTORS "AS IS"
+// AND ANY EXPRESS OR IMPLIED WARRANTIES, INCLUDING, BUT NOT LIMITED TO, THE
+// IMPLIED WARRANTIES OF MERCHANTABILITY AND FITNESS FOR A PARTICULAR PURPOSE
+// ARE DISCLAIMED. IN NO EVENT SHALL THE COPYRIGHT HOLDER OR CONTRIBUTORS BE
+// LIABLE FOR ANY DIRECT, INDIRECT, INCIDENTAL, SPECIAL, EXEMPLARY, OR
+// CONSEQUENTIAL DAMAGES (INCLUDING, BUT NOT LIMITED TO, PROCUREMENT OF
+// SUBSTITUTE GOODS OR SERVICES; LOSS OF USE, DATA, OR PROFITS; OR BUSINESS
+// INTERRUPTION) HOWEVER CAUSED AND ON ANY THEORY OF LIABILITY, WHETHER IN
+// CONTRACT, STRICT LIABILITY, OR TORT (INCLUDING NEGLIGENCE OR OTHERWISE)
+// ARISING IN ANY WAY OUT OF THE USE OF THIS SOFTWARE, EVEN IF ADVISED OF THE
+// POSSIBILITY OF SUCH DAMAGE.
+
+#pragma once
+
+#include <atomic>
+#include <condition_variable>
+#include <memory>
+#include <mutex>
+#include <optional>
+#include <queue>
+#include <string>
+#include <thread>
+#include <utility>
+
+#include <Eigen/Core>
+#include <Eigen/Geometry>
+#include <geometry_msgs/msg/twist_with_covariance_stamped.hpp>
+#include <hatchbed_common/localization/pose_buffer.h>
+#include <hatchbed_common/param_handler.h>
+#include <hatchbed_common/pointcloud/point_cloud2_util.hpp>
+#include <nav_msgs/msg/odometry.hpp>
+#include <rclcpp/rclcpp.hpp>
+#include <sensor_msgs/msg/point_cloud2.hpp>
+#include <small_gicp/ann/gaussian_voxelmap.hpp>
+#include <small_gicp/points/point_cloud.hpp>
+#include <std_srvs/srv/set_bool.hpp>
+#include <std_srvs/srv/trigger.hpp>
+#include <tf2_ros/buffer.h>
+#include <tf2_ros/transform_broadcaster.h>
+#include <tf2_ros/transform_listener.h>
+#include <visualization_msgs/msg/marker_array.hpp>
+
+#include <gicp_slam/slam_graph.h>
+#include <gicp_slam/types.h>
+
+namespace gicp_slam {
+
+class GicpSlamNode : public rclcpp::Node {
+public:
+    explicit GicpSlamNode(const rclcpp::NodeOptions& options);
+    ~GicpSlamNode();
+
+private:
+    void onInit();
+
+    // -------------------------------------------------------------------------
+    // ROS callbacks
+    // -------------------------------------------------------------------------
+
+    void onPointCloud(const sensor_msgs::msg::PointCloud2::ConstSharedPtr& msg);
+
+    // Body-frame twist with covariance. Integrates into T_dr_ and sigma_dr_.
+    // A helper node is expected to fuse wheel odometry and IMU upstream.
+    void onTwist(
+        const geometry_msgs::msg::TwistWithCovarianceStamped::ConstSharedPtr& msg);
+
+    // -------------------------------------------------------------------------
+    // Service handlers
+    // -------------------------------------------------------------------------
+
+    void onSaveMap(
+        const std_srvs::srv::Trigger::Request::SharedPtr req,
+        std_srvs::srv::Trigger::Response::SharedPtr res);
+    void onSetLocalizationOnly(
+        const std_srvs::srv::SetBool::Request::SharedPtr req,
+        std_srvs::srv::SetBool::Response::SharedPtr res);
+
+    // -------------------------------------------------------------------------
+    // Lidar odometry
+    // -------------------------------------------------------------------------
+
+    // Run per-scan GICP against the anchor map, apply quality gates, and publish
+    // lidar odometry. Returns true if a re-anchor (createNewNode) should be
+    // triggered based on overlap or geometry failure.
+    bool processLidarOdometry(
+        const small_gicp::PointCloud::Ptr& cloud_base,
+        const rclcpp::Time& stamp);
+
+    // Build the anchor GaussianVoxelMap from the current leaf voxelmap.
+    // Build odom anchor GaussianVoxelMap directly from a raw point cloud frame.
+    void buildAnchorMap(const small_gicp::PointCloud& cloud_base);
+
+    // Reset the anchor without creating a new SLAM node (failure recovery).
+    // Sets the new anchor origin from dead-reckoning (T_odom_anchor_ chained
+    // through the current T_dr_) and clears all anchor state. Immediately
+    // bootstraps the new anchor from cloud_base so GICP resumes on the next scan.
+    void resetAnchor(
+        const rclcpp::Time& scan_stamp,
+        const small_gicp::PointCloud::Ptr& cloud_base);
+
+    // -------------------------------------------------------------------------
+    // SLAM logic
+    // -------------------------------------------------------------------------
+
+    void createNewNode(
+        const rclcpp::Time& scan_stamp,
+        const small_gicp::PointCloud::Ptr& cloud_base);
+
+    // Background loop closure thread. Dequeues (node_id, source_cloud) work
+    // items, snapshots candidate data under graph_mutex_, runs GICP without the
+    // lock, then re-acquires graph_mutex_ to write results.
+    void lcThreadFunc();
+
+    // Background initialization thread. Active when a loaded map is present and
+    // init_state_ != FOUND. Dequeues live nodes, generates and scores hypotheses
+    // via Scan Context + GICP, and dispatches results to the main thread.
+    void initThreadFunc();
+
+    // Recompute T_map_odom_ from the latest optimized node. Must be called
+    // with graph_mutex_ already held.
+    void updateMapOdomTf();
+
+    // Timer callback: broadcast the cached T_map_odom_ as the map->odom TF.
+    // Acquires tf_mutex_ internally.
+    void broadcastMapOdomTf();
+
+    void checkPubTimeout();
+
+    // Publish graph node/edge markers. Called with graph_mutex_ held.
+    void publishGraphMarkers(const rclcpp::Time& stamp);
+
+    // Publish map cloud and per-node colored markers. Expensive; called from
+    // the LC thread. Must be called with graph_mutex_ held.
+    void publishHeavy(const rclcpp::Time& stamp);
+
+    // -------------------------------------------------------------------------
+    // TF helpers
+    // -------------------------------------------------------------------------
+
+    std::optional<Eigen::Isometry3d> lookupBaseSensorTf(
+        const std::string& sensor_frame, const rclcpp::Time& stamp);
+
+    // -------------------------------------------------------------------------
+    // ROS infrastructure
+    // -------------------------------------------------------------------------
+
+    rclcpp::TimerBase::SharedPtr init_timer_;
+    rclcpp::TimerBase::SharedPtr tf_timer_;
+    rclcpp::TimerBase::SharedPtr pub_timer_;
+
+    rclcpp::Subscription<sensor_msgs::msg::PointCloud2>::SharedPtr cloud_sub_;
+    rclcpp::Subscription<
+        geometry_msgs::msg::TwistWithCovarianceStamped>::SharedPtr twist_sub_;
+
+    rclcpp::Publisher<sensor_msgs::msg::PointCloud2>::SharedPtr map_pub_;
+    rclcpp::Publisher<visualization_msgs::msg::MarkerArray>::SharedPtr graph_pub_;
+    rclcpp::Publisher<visualization_msgs::msg::MarkerArray>::SharedPtr map_markers_pub_;
+    rclcpp::Publisher<nav_msgs::msg::Odometry>::SharedPtr lidar_odom_pub_;
+    rclcpp::Publisher<sensor_msgs::msg::PointCloud2>::SharedPtr lidar_frame_pub_;
+
+    rclcpp::Service<std_srvs::srv::Trigger>::SharedPtr save_srv_;
+    rclcpp::Service<std_srvs::srv::SetBool>::SharedPtr localization_only_srv_;
+
+    std::shared_ptr<tf2_ros::Buffer> tf_buffer_;
+    std::shared_ptr<tf2_ros::TransformListener> tf_listener_;
+    std::unique_ptr<tf2_ros::TransformBroadcaster> tf_broadcaster_;
+
+    std::shared_ptr<hatchbed_common::ParamHandler> params_;
+
+    // -------------------------------------------------------------------------
+    // Parameters
+    // -------------------------------------------------------------------------
+
+    bool mode_3d_          = false;
+    bool deskew_           = false;
+    bool localization_only_ = false;
+    std::string base_frame_ = "base_link";
+    std::string map_frame_ = "map";
+    std::string odom_frame_ = "odom";
+    std::string map_path_ = "/tmp/gicp_slam_map";
+
+    double frame_min_distance_   = 0.1;   // min XY travel between accumulated frames [m]
+    double frame_min_angle_      = 0.524; // min rotation between accumulated frames [rad]
+    double node_travel_distance_ = 3.0;   // XY travel from anchor start to create a node [m]
+    int    num_threads_ = 4;
+
+    // Odom path: anchor GaussianVoxelMap built once per reset directly from raw frame
+    double odom_anchor_cell_size_  = 0.3;  // GaussianVoxelMap cell size for odom registration [m]
+    double odom_anchor_voxel_size_ = 0.1;  // downsample of raw frame before building anchor [m]
+    int    odom_anchor_knn_        = 20;   // KNN for anchor covariance estimation
+
+    // Odom path: current frame preprocessing before GICP
+    double odom_frame_voxel_size_ = 0.0;   // source downsample [m], 0 = disabled
+    int    odom_frame_knn_        = 10;    // KNN for source cov estimation, 0 = floor only
+    double odom_frame_cov_floor_  = 0.01;  // isotropic cov floor [m^2] when odom_frame_knn=0
+
+    // SLAM node path: leaf voxelmap accumulation and finalization
+    double slam_map_voxel_size_   = 0.1;   // leaf voxelmap cell size [m]
+    double slam_map_cell_size_    = 0.3;   // GaussianVoxelMap cell size for node registration [m]
+    double slam_frame_voxel_size_ = 0.05;  // pre-voxel downsample before leaf map insertion [m]
+    int    slam_map_knn_          = 10;    // KNN for node covariance estimation
+
+    int    gicp_max_iterations_    = 20;
+    double gicp_max_correspondence_ = 1.0;
+
+    // Lidar odometry quality gates
+    int    min_inliers_threshold_    = 50;      // min GICP inliers
+    double max_condition_number_     = 1000.0;  // max H condition number
+    double odom_mahal_confidence_    = 0.99;    // confidence level[0.0, 1.0] for the Mahalanobis
+                                                // distance gate to reject bad GICP matches.
+    int    max_consecutive_failures_ = 5;       // GICP failures before anchor reset
+
+    double cov_scale_position_         = 100.0;
+    double cov_scale_rotation_         = 10.0;
+    double cov_noise_floor_m_          = 0.01;
+    double cov_noise_floor_deg_        = 0.05;
+    double lc_search_radius_           = 10.0;
+    int    lc_min_inliers_             = 100;
+    double lc_attempt_trans_threshold_ = 1.0;  // [m]
+    double lc_attempt_rot_threshold_   = 0.5;  // [rad]
+
+    // Multi-resolution loop closure: coarse stage parameters.
+    // The coarse stage runs first with a larger cell map and wider correspondence
+    // distance to improve the initial guess before the fine-stage registration.
+    double lc_coarse_cell_size_    = 1.0;   // [m] GaussianVoxelMap cell size
+    double lc_coarse_corr_dist_    = 3.0;   // [m] max correspondence distance
+    int    lc_coarse_max_iter_     = 15;    // max GICP iterations
+    int    lc_coarse_min_inliers_  = 20;    // min inliers to pass coarse stage
+
+    int    ceres_max_iterations_   = 100;
+    int    max_temp_nodes_         = 20;
+    double tf_publish_rate_        = 10.0;
+    double map_publish_voxel_size_ = 0.0;
+
+    // Scan Context descriptor shape
+    int    sc_n_rings_    = 20;
+    int    sc_n_sectors_  = 60;
+    double sc_max_radius_ = 30.0;  // [m]
+
+    // Initialization against a loaded map
+    double init_sc_reject_threshold_   = 0.55;  // descriptor distance above which skip GICP
+    int    init_top_k_candidates_      = 20;    // ring-key pre-filter: top-K for full match
+    int    init_top_m_gicp_            = 5;     // top-M descriptor matches to attempt GICP
+    double init_merge_trans_threshold_ = 1.0;   // [m] max translation diff to merge hypotheses
+    double init_merge_rot_threshold_   = 0.2;   // [rad] max rotation diff to merge hypotheses
+    int    init_overlap_min_inliers_   = 30;    // inlier count for positive overlap vote
+    double init_contradiction_penalty_ = 2.0;   // weight applied to contradicting live nodes
+    double init_partial_threshold_     = 0.3;   // aggregate score to enter PARTIAL state
+    double init_accept_threshold_      = 0.6;   // aggregate score to attempt FOUND transition
+    double init_gap_threshold_         = 0.2;   // min score gap between best and second-best
+
+    // -------------------------------------------------------------------------
+    // State
+    // -------------------------------------------------------------------------
+
+    SlamGraph::Ptr graph_;
+
+    // Initialization state; NONE when no map was loaded at startup.
+    InitState init_state_ = InitState::NONE;
+
+    // Live candidate alignments accumulated by the init thread.
+    // Persists across queue items until FOUND or a manual reset.
+    std::vector<InitHypothesis> hypotheses_;
+
+    // Current map -> odom correction; updated after each graph optimization and
+    // broadcast as the map -> odom TF.
+    Eigen::Isometry3d T_map_odom_ = Eigen::Isometry3d::Identity();
+
+    // Anchor origin in the odom frame.
+    // Set to Identity at startup (robot starts at the odom origin).
+    // Updated to last_lidar_odom_pose_ on normal re-anchor, or chained through
+    // T_anchor_dr_ on failure reset (when lidar odom has not been active).
+    Eigen::Isometry3d T_odom_anchor_ = Eigen::Isometry3d::Identity();
+
+    // Dead-reckoning pose relative to the current anchor start, integrated from
+    // the twist input. Reset to Identity on every anchor reset or node creation.
+    // Used directly as the GICP initial guess and for the frame gate.
+    Eigen::Isometry3d T_anchor_dr_ = Eigen::Isometry3d::Identity();
+
+    // Value of T_anchor_dr_ at the time the last frame was merged into the leaf
+    // map. Used to gate incoming frames by minimum travel distance / rotation.
+    Eigen::Isometry3d T_anchor_dr_at_last_merge_ = Eigen::Isometry3d::Identity();
+
+    // Accumulated pose covariance since the current anchor start, propagated
+    // from the twist covariance at each onTwist call.  Resets to zero on
+    // every anchor reset or node creation.  Used as the inter-node covariance
+    // for SLAM odometry edges and as sigma_twist in the Mahalanobis quality
+    // check.  In 2D mode only the (x, y, rz) sub-block is populated; in 3D
+    // mode the full 6x6 is used.
+    Info6d sigma_dr_ = Info6d::Zero();
+
+    // Inter-node lidar odom edge data saved at each node creation for the edge to the
+    // next node. Delta = GICP-based or DR-based displacement from the saved anchor
+    // origin to the trigger scan (in anchor-local frame). Covariance = GICP covariance
+    // when registration succeeded, or accumulated DR covariance as fallback. Both must
+    // be captured before resetAnchor() runs at the end of createNewNode().
+    Eigen::Isometry3d prev_node_lidar_odom_delta_ = Eigen::Isometry3d::Identity();
+    Info6d            prev_node_lidar_odom_cov_   = Info6d::Zero();
+    bool              has_prev_node_lidar_odom_   = false;
+
+    // Most recent successful GICP covariance in anchor frame (scaled, no noise floor).
+    // Updated on each passing GICP registration; used for inter-node lidar odom edges.
+    Info6d last_lidar_odom_cov_anchor_ = Info6d::Zero();
+    bool   has_lidar_odom_cov_         = false;
+
+    double mahal_threshold_ = 16.0;
+
+    // Per-DOF scale factors applied to the GICP covariance as diag(s)*C*diag(s).
+    // Elements are sqrt(cov_scale_position_) for x/y/z and sqrt(cov_scale_rotation_) for r/p/y,
+    // so diagonal variances are multiplied by the respective scale parameter.
+    Eigen::Matrix<double, 6, 1> cov_scale_ = Eigen::Matrix<double, 6, 1>::Constant(1.0);
+
+    // Per-DOF variance floor added to the covariance after scaling.
+    // Elements are [sx^2, sy^2, sz^2, srx^2, sry^2, srz^2] in SI units (m^2, rad^2).
+    Eigen::Matrix<double, 6, 1> cov_noise_floor_ = Eigen::Matrix<double, 6, 1>::Zero();
+
+    // Leaf voxelmap accumulating frames for the node currently being built.
+    // Points are stored in anchor-local frame (T_anchor_dr_ applied at insertion
+    // time).
+    VoxelMap::Ptr current_leaf_map_;
+
+    // GaussianVoxelMap snapshot of the current anchor, built from current_leaf_map_
+    // after the first frame accumulates. Held fixed for the anchor period.
+    small_gicp::GaussianVoxelMap::Ptr anchor_gicp_map_;
+
+    int    consecutive_failures_ = 0;
+    size_t odom_scan_count_     = 0;  // for odom profiler print interval
+
+    // Best available lidar odom pose in odom frame. Updated by processLidarOdometry
+    // on every scan: GICP result on success, last-GICP + DR delta on failure.
+    // Seeded to T_odom_anchor_ on each anchor reset so that the anchor-frame
+    // expression (T_odom_anchor_.inverse() * last_lidar_odom_pose_) is Identity
+    // before the first GICP call in a new anchor period.
+    Eigen::Isometry3d last_lidar_odom_pose_ = Eigen::Isometry3d::Identity();
+
+    // Dead-reckoning pose at the time of the last successful GICP registration,
+    // in the current anchor frame. Used to compute the DR delta since last
+    // success for the GICP initial guess. Reset to Identity on anchor reset.
+    Eigen::Isometry3d T_anchor_dr_at_last_odom_ = Eigen::Isometry3d::Identity();
+
+    // Anchor odom pose stored at the most recent SLAM node creation.
+    // Used with the optimized node pose to recover T_map_odom_ after optimization.
+    Eigen::Isometry3d latest_node_anchor_odom_pose_ = Eigen::Isometry3d::Identity();
+    uint64_t latest_node_id_ = 0;
+    bool     has_any_node_   = false;
+
+    // Twist input state
+    geometry_msgs::msg::Twist last_twist_;
+    rclcpp::Time              last_twist_stamp_;
+    bool                      twist_initialized_ = false;
+
+    // Pose buffer: dead-reckoning poses in the current anchor frame, keyed by
+    // ROS time.  Used for per-point deskewing.  All entries are re-expressed in
+    // the new anchor frame whenever the anchor resets (applyTransform).
+    hatchbed_common::localization::PoseBuffer pose_buffer_;
+
+    // -------------------------------------------------------------------------
+    // Loop closure background thread
+    // -------------------------------------------------------------------------
+
+    // Protects all SlamGraph accesses shared between the ROS callbacks and the
+    // LC thread. updateMapOdomTf(), publishGraphMarkers(), and publishHeavy()
+    // are always called with this lock already held by the caller.
+    // broadcastMapOdomTf() acquires it directly (timer callback).
+    std::mutex graph_mutex_;
+    std::mutex tf_mutex_;
+
+    // Work queue fed by createNewNode() and drained by lcThreadFunc().
+    // Each item is (new_node_id, preprocessed_source_cloud).
+    std::mutex              lc_mutex_;
+    std::condition_variable lc_cv_;
+    std::queue<std::pair<uint64_t, small_gicp::PointCloud::Ptr>> lc_queue_;
+    std::atomic<bool>       lc_running_{false};
+    std::atomic<bool>       publish_heavy_pending_{false};
+    std::atomic<double>     last_pub_stamp_ = 0;
+    std::thread             lc_thread_;
+
+    // -------------------------------------------------------------------------
+    // Initialization background thread
+    // -------------------------------------------------------------------------
+
+    // Work queue fed by createNewNode() while init_state_ is SEARCHING or PARTIAL.
+    // Each item is (live_node_id, preprocessed_source_cloud).
+    std::mutex              init_mutex_;
+    std::condition_variable init_cv_;
+    std::queue<std::pair<uint64_t, small_gicp::PointCloud::Ptr>> init_queue_;
+    std::atomic<bool>       init_running_{false};
+    std::thread             init_thread_;
+
+    visualization_msgs::msg::MarkerArray node_colored_map_markers_;
+};
+
+}  // namespace gicp_slam
