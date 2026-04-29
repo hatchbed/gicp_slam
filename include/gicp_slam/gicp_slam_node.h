@@ -37,6 +37,7 @@
 #include <string>
 #include <thread>
 #include <utility>
+#include <vector>
 
 #include <Eigen/Core>
 #include <Eigen/Geometry>
@@ -195,9 +196,9 @@ private:
     std::string odom_frame_ = "odom";
     std::string map_path_ = "/tmp/gicp_slam_map";
 
-    double frame_min_distance_   = 0.1;   // min XY travel between accumulated frames [m]
-    double frame_min_angle_      = 0.524; // min rotation between accumulated frames [rad]
-    double node_travel_distance_ = 3.0;   // XY travel from anchor start to create a node [m]
+    double frame_min_distance_   = 0.1;    // min XY travel between accumulated frames [m]
+    double frame_min_angle_      = 0.524;  // min rotation between accumulated frames [rad]
+    double node_travel_distance_ = 3.0;    // XY travel from anchor start to create a node [m]
     int    num_threads_ = 4;
 
     // Odom path: anchor GaussianVoxelMap built once per reset directly from raw frame

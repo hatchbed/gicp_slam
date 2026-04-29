@@ -129,8 +129,8 @@ void GicpSlamNode::onInit() {
                    "GaussianVoxelMap cell size for SLAM node registration [m]")
                    .min(0.01).max(5.0).declare();
     params_->param(&slam_frame_voxel_size_, "slam_frame_voxel_size", 0.05,
-                   "Voxel downsample resolution applied to each frame before leaf map insertion [m]; "
-                   "min_sq_dist_in_cell is set to slam_frame_voxel_size^2")
+                   "Voxel downsample resolution applied to each frame before leaf map insertion "
+                   "[m]; min_sq_dist_in_cell is set to slam_frame_voxel_size^2")
                    .min(0.001).max(1.0).declare();
     params_->param(&slam_map_knn_, "slam_map_knn", 10,
                    "KNN neighbors for SLAM node covariance estimation in extractSourceCloud")
@@ -184,9 +184,9 @@ void GicpSlamNode::onInit() {
                             std::pow(value, 2),  // x
                             std::pow(value, 2),  // y
                             std::pow(value, 2),  // z
-                            std::pow(cov_noise_floor_deg_ * M_PI / 180.0, 2), // roll
-                            std::pow(cov_noise_floor_deg_ * M_PI / 180.0, 2), // pitch
-                            std::pow(cov_noise_floor_deg_ * M_PI / 180.0, 2); // yaw
+                            std::pow(cov_noise_floor_deg_ * M_PI / 180.0, 2),  // roll
+                            std::pow(cov_noise_floor_deg_ * M_PI / 180.0, 2),  // pitch
+                            std::pow(cov_noise_floor_deg_ * M_PI / 180.0, 2);  // yaw
                     }).declare();
     params_->param(&cov_noise_floor_deg_, "cov_noise_floor_deg", 0.05,
                    "Minimum angular uncertainty in degrees added to GICP-based edge covariance")
@@ -195,9 +195,9 @@ void GicpSlamNode::onInit() {
                             std::pow(cov_noise_floor_m_, 2),  // x
                             std::pow(cov_noise_floor_m_, 2),  // y
                             std::pow(cov_noise_floor_m_, 2),  // z
-                            std::pow(value * M_PI / 180.0, 2), // roll
-                            std::pow(value * M_PI / 180.0, 2), // pitch
-                            std::pow(value * M_PI / 180.0, 2); // yaw
+                            std::pow(value * M_PI / 180.0, 2),  // roll
+                            std::pow(value * M_PI / 180.0, 2),  // pitch
+                            std::pow(value * M_PI / 180.0, 2);  // yaw
                     }).declare();
     params_->param(&lc_search_radius_, "lc_search_radius", 10.0,
                    "XY radius for loop closure candidate search [m]")
@@ -294,9 +294,9 @@ void GicpSlamNode::onInit() {
         std::pow(cov_noise_floor_m_, 2),  // x
         std::pow(cov_noise_floor_m_, 2),  // y
         std::pow(cov_noise_floor_m_, 2),  // z
-        std::pow(cov_noise_floor_deg_ * M_PI / 180.0, 2), // roll
-        std::pow(cov_noise_floor_deg_ * M_PI / 180.0, 2), // pitch
-        std::pow(cov_noise_floor_deg_ * M_PI / 180.0, 2); // yaw
+        std::pow(cov_noise_floor_deg_ * M_PI / 180.0, 2),  // roll
+        std::pow(cov_noise_floor_deg_ * M_PI / 180.0, 2),  // pitch
+        std::pow(cov_noise_floor_deg_ * M_PI / 180.0, 2);  // yaw
 
     graph_ = std::make_shared<SlamGraph>(slam_map_voxel_size_, slam_map_cell_size_, mode_3d_);
     HB_INFO(this, "GICP SLAM initialized in {} mode.", mode_3d_ ? "3D" : "2D");
