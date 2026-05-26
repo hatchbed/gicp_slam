@@ -48,7 +48,7 @@ target_link_libraries(${PROJECT_NAME}
   Ceres::ceres
   Eigen3::Eigen
   hatchbed_common::common
-  hatchbed_common::localization
+  hatchbed_common::transforms
   hatchbed_common::logging
   hatchbed_common::pointcloud
   hdf5::hdf5_cpp

@@ -42,7 +42,7 @@
 #include <Eigen/Core>
 #include <Eigen/Geometry>
 #include <geometry_msgs/msg/twist_with_covariance_stamped.hpp>
-#include <hatchbed_common/localization/pose_buffer.h>
+#include <hatchbed_common/transforms/pose_buffer.h>
 #include <hatchbed_common/param_handler.h>
 #include <hatchbed_common/pointcloud/point_cloud2_util.hpp>
 #include <nav_msgs/msg/odometry.hpp>
@@ -369,7 +369,7 @@ private:
     // Pose buffer: dead-reckoning poses in the current anchor frame, keyed by
     // ROS time.  Used for per-point deskewing.  All entries are re-expressed in
     // the new anchor frame whenever the anchor resets (applyTransform).
-    hatchbed_common::localization::PoseBuffer pose_buffer_;
+    hatchbed_common::transforms::PoseBuffer pose_buffer_;
 
     // -------------------------------------------------------------------------
     // Loop closure background thread
