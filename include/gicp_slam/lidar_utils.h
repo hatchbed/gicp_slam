@@ -43,16 +43,6 @@
 namespace gicp_slam {
 namespace lidar_utils {
 
-// Result of a GICP registration attempt.
-struct RegistrationResult {
-    Eigen::Isometry3d T_target_source = Eigen::Isometry3d::Identity();
-    // 6x6 information matrix from the GICP Hessian (H = J^T * J)
-    Info6d information = Info6d::Zero();
-    bool converged = false;
-    size_t num_inliers = 0;
-    double error = 0.0;
-};
-
 // ---------------------------------------------------------------------------
 // Point cloud I/O
 // ---------------------------------------------------------------------------
@@ -114,13 +104,14 @@ small_gicp::PointCloud::Ptr preprocessCloud(
 
 // Register source against a GaussianVoxelMap target using VGICP.
 // init_T: initial guess for T_target_source.
-// Returns nullopt if registration did not converge or num_inliers < min_inliers.
+// Returns nullopt if registration did not converge
+//         or inlier_percent < min_inlier_percent.
 std::optional<RegistrationResult> registerClouds(
     const small_gicp::GaussianVoxelMap& target,
     const small_gicp::PointCloud& source,
     const Eigen::Isometry3d& init_T,
     const small_gicp::RegistrationSetting& setting,
-    size_t min_inliers = 100);
+    double min_inlier_percent = 80);
 
 // Like registerClouds but always returns the full result without quality filtering.
 // Use when custom quality gates are needed (e.g., per-scan lidar odometry).
@@ -137,6 +128,14 @@ Eigen::Matrix3d extractXYYawInfo(const Info6d& info6);
 // Off-diagonal coupling to z/roll/pitch is set to zero; their diagonal
 // entries are set to 'locked_weight' so the 6x6 matrix is positive definite.
 Info6d embedXYYawInfo(const Eigen::Matrix3d& info3, double locked_weight = 1.0);
+
+// Check how many points in source_cloud, when transformed by T_target_source,
+// fall within max_correspondence_dist of a valid voxel mean in target_map.
+size_t countOverlapInliers(
+    const small_gicp::PointCloud& source_cloud,
+    const Eigen::Isometry3d& T_target_source,
+    const small_gicp::GaussianVoxelMap& target_map,
+    double max_correspondence_dist);
 
 // ---------------------------------------------------------------------------
 // Pose conversion helpers

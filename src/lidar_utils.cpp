@@ -184,21 +184,15 @@ std::optional<RegistrationResult> registerClouds(
     const small_gicp::PointCloud& source,
     const Eigen::Isometry3d& init_T,
     const small_gicp::RegistrationSetting& setting,
-    size_t min_inliers) {
+    double min_inlier_percent) {
 
-    const auto result = small_gicp::align(target, source, init_T, setting);
+    const auto result = registerRaw(target, source, init_T, setting);
 
-    if (!result.converged || result.num_inliers < min_inliers) {
+    if (!result.converged || result.inlier_percent < min_inlier_percent) {
         return std::nullopt;
     }
 
-    RegistrationResult out;
-    out.T_target_source = result.T_target_source;
-    out.information     = result.H;  // GICP Hessian as information matrix
-    out.converged       = result.converged;
-    out.num_inliers     = result.num_inliers;
-    out.error           = result.error;
-    return out;
+    return result;
 }
 
 RegistrationResult registerRaw(
@@ -214,7 +208,8 @@ RegistrationResult registerRaw(
     out.information     = r.H;
     out.converged       = r.converged;
     out.num_inliers     = r.num_inliers;
-    out.error           = r.error;
+    out.inlier_percent  = (100.0 * r.num_inliers) / source.size();
+    out.error           = r.error / r.num_inliers;
     return out;
 }
 
@@ -243,6 +238,51 @@ Info6d embedXYYawInfo(const Eigen::Matrix3d& info3, double locked_weight) {
     out(kPoseIdxRX, kPoseIdxRX) = locked_weight;
     out(kPoseIdxRY, kPoseIdxRY) = locked_weight;
     return out;
+}
+
+size_t countOverlapInliers(
+    const small_gicp::PointCloud& source_cloud,
+    const Eigen::Isometry3d& T_target_source,
+    const small_gicp::GaussianVoxelMap& target_map,
+    double max_correspondence_dist)
+{
+    size_t inliers = 0;
+    const double max_dist_sq = max_correspondence_dist * max_correspondence_dist;
+
+    // The inverse resolution used for voxel coordinates
+    const double inv_res = target_map.inv_leaf_size;
+
+    for (size_t i = 0; i < source_cloud.size(); ++i) {
+        Eigen::Vector4d pt = source_cloud.point(i);
+        Eigen::Vector4d pt_target = T_target_source * pt;
+
+        // Calculate the voxel coordinate
+        Eigen::Vector3i voxel_coord = (pt_target.head<3>() * inv_res).array().floor().cast<int>();
+
+        // Look up the voxel in the spatial hash map
+        auto it = target_map.voxels.find(voxel_coord);
+        if (it != target_map.voxels.end()) {
+            size_t voxel_index = it->second;
+
+            // Extract the shared_ptr to the pair
+            const auto& voxel_ptr = target_map.flat_voxels[voxel_index];
+            if (voxel_ptr) {
+                const auto& gaussian = voxel_ptr->second;
+
+                // Calculate squared distance from point to voxel mean.
+                double dx = gaussian.mean[0] - pt_target[0];
+                double dy = gaussian.mean[1] - pt_target[1];
+                double dz = gaussian.mean[2] - pt_target[2];
+                double dist_sq = dx * dx + dy * dy + dz * dz;
+
+                if (dist_sq <= max_dist_sq) {
+                    inliers++;
+                }
+            }
+        }
+    }
+
+    return inliers;
 }
 
 // ---------------------------------------------------------------------------

@@ -39,6 +39,7 @@
 #include <small_gicp/util/downsampling_tbb.hpp>
 #include <gicp_slam/serialization.h>
 #include <gicp_slam/visualization.h>
+#include <hatchbed_common/logging/message_formatting.h>
 #include <hatchbed_common/logging.h>
 #include <hatchbed_common/simple_profiler.h>
 #include <rclcpp_components/register_node_macro.hpp>
@@ -136,9 +137,9 @@ void GicpSlamNode::onInit() {
                    "KNN neighbors for SLAM node covariance estimation in extractSourceCloud")
                    .min(1).max(50).declare();
 
-    params_->param(&min_inliers_threshold_, "min_inliers_threshold", 50,
-                   "Min GICP inlier count for lidar odometry quality gate")
-                   .min(1).max(10000).dynamic().declare();
+    params_->param(&odom_min_inlier_percent_, "odom_min_inlier_percent", 80.0,
+                   "Min GICP inlier percent for lidar odometry quality gate")
+                   .min(0.0).max(100.0).dynamic().declare();
     params_->param(&max_condition_number_, "max_condition_number", 1000.0,
                    "Max H condition number for lidar odometry quality gate")
                    .min(1.0).max(1e9).dynamic().declare();
@@ -202,9 +203,9 @@ void GicpSlamNode::onInit() {
     params_->param(&lc_search_radius_, "lc_search_radius", 10.0,
                    "XY radius for loop closure candidate search [m]")
                    .min(0.5).max(100.0).dynamic().declare();
-    params_->param(&lc_min_inliers_, "lc_min_inliers", 100,
-                   "Minimum GICP inlier count for an accepted loop closure match")
-                   .min(1).max(10000).dynamic().declare();
+    params_->param(&lc_min_inlier_percent_, "lc_min_inlier_percent", 80.0,
+                   "Minimum GICP inlier percent for an accepted loop closure match")
+                   .min(0.0).max(100.0).dynamic().declare();
     params_->param(&lc_attempt_trans_threshold_, "lc_attempt_trans_threshold", 1.0,
                    "Min translation change [m] in initial guess before retrying a "
                    "failed loop closure between the same node pair")
@@ -222,9 +223,9 @@ void GicpSlamNode::onInit() {
     params_->param(&lc_coarse_max_iter_, "lc_coarse_max_iter", 15,
                    "Coarse loop closure max GICP iterations")
                    .min(1).max(100).declare();
-    params_->param(&lc_coarse_min_inliers_, "lc_coarse_min_inliers", 20,
-                   "Min inliers for coarse loop closure stage to pass")
-                   .min(1).max(1000).declare();
+    params_->param(&lc_coarse_min_inlier_percent_, "lc_coarse_min_inlier_percent", 80.0,
+                   "Min inlier percent for coarse loop closure stage to pass")
+                   .min(0.0).max(100.0).declare();
 
     params_->param(&ceres_max_iterations_, "ceres_max_iterations", 100,
                    "Max Ceres solver iterations per optimization call")
@@ -261,9 +262,9 @@ void GicpSlamNode::onInit() {
     params_->param(&init_merge_rot_threshold_, "init_merge_rot_threshold", 0.2,
                    "Max rotation [rad] to merge two hypotheses into one")
                    .min(0.01).max(M_PI).declare();
-    params_->param(&init_overlap_min_inliers_, "init_overlap_min_inliers", 30,
+    params_->param(&init_min_inlier_percent_, "init_min_inlier_percent", 80.0,
                    "Min inlier count for a live-node overlap to count as a support vote")
-                   .min(1).max(1000).declare();
+                   .min(0).max(100).declare();
     params_->param(&init_contradiction_penalty_, "init_contradiction_penalty", 2.0,
                    "Weight of contradicting live nodes in the hypothesis scoring formula")
                    .min(0.0).max(10.0).dynamic().declare();
@@ -328,6 +329,11 @@ void GicpSlamNode::onInit() {
     if (localization_only_) {
         graph_->lockMap();
         graph_->setLocalizationOnly(true);
+
+        // 2. Run the decoupled systematic self-evaluation
+        graph_->evaluateScanContextPerformance(lc_search_radius_, sc_n_sectors_,
+                                               init_sc_reject_threshold_);
+
         HB_INFO(this, "Starting in localization-only mode ({} static nodes).",
                 graph_->nodeCount());
     }
@@ -365,10 +371,14 @@ void GicpSlamNode::onInit() {
         std::bind(&GicpSlamNode::onSetLocalizationOnly, this,
                   std::placeholders::_1, std::placeholders::_2));
 
-    HB_INFO(this, "GICP SLAM node ready.");
-
     lc_running_ = true;
     lc_thread_  = std::thread(&GicpSlamNode::lcThreadFunc, this);
+
+    if (loaded_graph) {
+        init_state_ = InitState::STARTUP;
+        init_running_ = true;
+        init_thread_ = std::thread(&GicpSlamNode::initThreadFunc, this);
+    }
 }
 
 GicpSlamNode::~GicpSlamNode() {
@@ -535,6 +545,7 @@ void GicpSlamNode::onPointCloud(
     profile_scope("tf_lookup");
     auto T_base_sensor = lookupBaseSensorTf(msg->header.frame_id, msg->header.stamp);
     if (!T_base_sensor) {
+        HB_WARN_THROTTLE(this, get_clock(), 10000, "Failed TF lookup for sensor.");
         return;
     }
 
@@ -712,16 +723,16 @@ bool GicpSlamNode::processLidarOdometry(
 
     // --- Quality gate 2: minimum inliers ---
     if (passed &&
-        gicp.num_inliers < static_cast<size_t>(min_inliers_threshold_)) {
+        gicp.inlier_percent < static_cast<size_t>(odom_min_inlier_percent_)) {
         passed = false;
-        HB_DEBUG(this, "[odom] insufficient GICP inliers: {} < {}", gicp.num_inliers,
-                 min_inliers_threshold_);
+        HB_DEBUG(this, "[odom] insufficient GICP inlier percent: {:2} < {:2}",
+                 gicp.inlier_percent, odom_min_inlier_percent_);
     }
 
     // --- Quality gate 3: H condition number ---
     if (passed && gicp_condition > max_condition_number_) {
         passed = false;
-        HB_DEBUG(this, "[odom] GICP condition too large: {} > {}", gicp_condition,
+        HB_DEBUG(this, "[odom] GICP condition too large: {:2} > {:2}", gicp_condition,
                  max_condition_number_);
     }
 
@@ -831,8 +842,8 @@ bool GicpSlamNode::processLidarOdometry(
 
         HB_WARN_THROTTLE(this, get_clock(), 1000,
                          "Lidar odom quality gate failed "
-                         "(failures: {} / {}, inliers: {}, cond: {:.0})",
-                         consecutive_failures_, max_consecutive_failures_, gicp.num_inliers,
+                         "(failures: {} / {}, inlier %: {:2f}, cond: {:.2f})",
+                         consecutive_failures_, max_consecutive_failures_, gicp.inlier_percent,
                          gicp_condition);
 
         if (consecutive_failures_ >= max_consecutive_failures_) {
@@ -912,6 +923,12 @@ void GicpSlamNode::resetAnchor(
     // in whichever profiler frame is currently active.
     buildAnchorMap(*cloud_base);
 
+    if (init_state_ == InitState::STARTUP && graph_->nodeCount() > 0)
+    {
+        createStartupProvisionalNode(scan_stamp);
+        init_state_ = InitState::SEARCHING;
+    }
+
     HB_INFO(this, "Odometry anchor reset at {:.3f}", T_odom_anchor_);
 }
 
@@ -927,6 +944,8 @@ void GicpSlamNode::createNewNode(
         HB_WARN(this, "Skipping node creation: leaf map is empty.");
         return;
     }
+
+    HB_DEBUG(this, "Creating new node ...");
 
     // Node-creation profiler: separate frame from the odom profiler (which was
     // already finalized before this call in onPointCloud).
@@ -947,6 +966,16 @@ void GicpSlamNode::createNewNode(
     {
         profile_scope("graph_update");
         std::lock_guard<std::mutex> lock(graph_mutex_);
+
+        if (startup_provisional_id_) {
+            uint64_t prov_id = *startup_provisional_id_;
+            HB_INFO(this, "Removing startup provisional node {}.", prov_id);
+            graph_->removeNode(prov_id);
+
+            // Reset live tracking states back to startup clean-slate
+            startup_provisional_id_   = std::nullopt;
+            has_prev_node_lidar_odom_ = false;
+        }
 
         // Node pose in map frame = T_map_odom * T_odom_anchor (the anchor origin)
         const Eigen::Isometry3d T_map_node = T_map_odom_ * T_odom_anchor_;
@@ -1026,6 +1055,13 @@ void GicpSlamNode::createNewNode(
     }
     lc_cv_.notify_one();
 
+    // Enqueue for initialization if we haven't found our place yet
+    if (init_state_ == InitState::SEARCHING || init_state_ == InitState::PARTIAL) {
+        std::lock_guard<std::mutex> lock(init_mutex_);
+        init_queue_.emplace(new_id, source_cloud);
+        init_cv_.notify_one();
+    }
+
     // Immediately seed the new anchor so GICP resumes on the next scan.
     // anchor_reset sub-steps (slam_seed, anchor_downsample, anchor_preprocess,
     // anchor_build_map) appear as siblings in this profiler frame.
@@ -1037,6 +1073,46 @@ void GicpSlamNode::createNewNode(
     HB_INFO(this, "Node {} profile:{}", new_id, profile::get());
 }
 
+void GicpSlamNode::createStartupProvisionalNode(const rclcpp::Time& scan_stamp) {
+    auto source_cloud = lidar_utils::extractSourceCloud(*current_leaf_map_, slam_map_knn_, num_threads_);
+    auto gicp_map = lidar_utils::buildGicpMap(*source_cloud, slam_map_cell_size_);
+    auto coarse_gicp_map = lidar_utils::buildGicpMap(*source_cloud, lc_coarse_cell_size_);
+
+    uint64_t new_id;
+    {
+        std::lock_guard<std::mutex> lock(graph_mutex_);
+
+        const Eigen::Isometry3d T_map_node = T_map_odom_ * T_odom_anchor_;
+        Pose6d pose = lidar_utils::isometryToPose(T_map_node);
+
+        new_id = graph_->addNode(pose, current_leaf_map_, gicp_map);
+        graph_->getNode(new_id).coarse_gicp_map = coarse_gicp_map;
+
+        latest_node_id_ = new_id;
+        latest_node_anchor_odom_pose_ = T_odom_anchor_;
+        has_any_node_ = true;
+        startup_provisional_id_ = new_id;
+
+        if (graph_->isLocalizationOnly()) {
+            graph_->trimTempNodes(max_temp_nodes_);
+        }
+
+        graph_->optimize(ceres_max_iterations_);
+        updateMapOdomTf();
+        publish_heavy_pending_ = true;
+        publishGraphMarkers(now());
+
+        HB_INFO(this, "Created startup provisional node {} for instant localization.", new_id);
+    }
+
+    // Enqueue for background initialization thread
+    {
+        std::lock_guard<std::mutex> lock(init_mutex_);
+        init_queue_.emplace(new_id, source_cloud);
+        init_cv_.notify_one();
+    }
+}
+
 void GicpSlamNode::lcThreadFunc() {
     size_t lc_batch_count = 0;
 
@@ -1044,6 +1120,7 @@ void GicpSlamNode::lcThreadFunc() {
         uint64_t new_id;
         small_gicp::PointCloud::Ptr source;
 
+        HB_DEBUG(this, "Waiting for work item ...");
         // Wait for a work item.
         {
             std::unique_lock<std::mutex> lock(lc_mutex_);
@@ -1051,6 +1128,7 @@ void GicpSlamNode::lcThreadFunc() {
                 return !lc_queue_.empty() || !lc_running_;
             });
             if (!lc_running_ && lc_queue_.empty()) {
+                HB_INFO(this, "Exiting processing loop ...");
                 return;
             }
             new_id = lc_queue_.front().first;
@@ -1080,10 +1158,8 @@ void GicpSlamNode::lcThreadFunc() {
         std::vector<CandSnap> snaps;
 
         double search_radius, corr_dist, attempt_trans, attempt_rot;
-        double coarse_corr_dist;
-        int    max_iter, min_inliers, ceres_max_iter;
-        int    coarse_max_iter, coarse_min_inliers;
-
+        double coarse_corr_dist, min_inlier_percent, coarse_min_inlier_percent;
+        int    max_iter, ceres_max_iter, coarse_max_iter;
         {
             profile_scope("graph_snapshot");
             std::lock_guard<std::mutex> lock(graph_mutex_);
@@ -1093,16 +1169,16 @@ void GicpSlamNode::lcThreadFunc() {
                 continue;
             }
 
-            search_radius      = lc_search_radius_;
-            corr_dist          = gicp_max_correspondence_;
-            max_iter           = gicp_max_iterations_;
-            min_inliers        = lc_min_inliers_;
-            attempt_trans      = lc_attempt_trans_threshold_;
-            attempt_rot        = lc_attempt_rot_threshold_;
-            ceres_max_iter     = ceres_max_iterations_;
-            coarse_corr_dist   = lc_coarse_corr_dist_;
-            coarse_max_iter    = lc_coarse_max_iter_;
-            coarse_min_inliers = lc_coarse_min_inliers_;
+            search_radius             = lc_search_radius_;
+            corr_dist                 = gicp_max_correspondence_;
+            max_iter                  = gicp_max_iterations_;
+            min_inlier_percent        = lc_min_inlier_percent_;
+            attempt_trans             = lc_attempt_trans_threshold_;
+            attempt_rot               = lc_attempt_rot_threshold_;
+            ceres_max_iter            = ceres_max_iterations_;
+            coarse_corr_dist          = lc_coarse_corr_dist_;
+            coarse_max_iter           = lc_coarse_max_iter_;
+            coarse_min_inlier_percent = lc_coarse_min_inlier_percent_;
 
             const Eigen::Isometry3d T_map_new =
                 lidar_utils::poseToIsometry(*graph_->getNode(new_id).pose);
@@ -1152,7 +1228,7 @@ void GicpSlamNode::lcThreadFunc() {
                 profile_scope("lc_gicp_coarse");
                 auto coarse_result = lidar_utils::registerClouds(
                     *snap.coarse_gicp_map, *source, snap.init_T, coarse_setting,
-                    static_cast<size_t>(coarse_min_inliers));
+                    coarse_min_inlier_percent);
                 if (!coarse_result) {
                     std::lock_guard<std::mutex> lock(graph_mutex_);
                     if (graph_->hasNode(new_id) && graph_->hasNode(snap.id)) {
@@ -1166,8 +1242,7 @@ void GicpSlamNode::lcThreadFunc() {
             // Stage 2: fine alignment using coarse result (or graph pose) as initial guess.
             profile_scope("lc_gicp_fine");
             auto result = lidar_utils::registerClouds(
-                *snap.gicp_map, *source, fine_init_T, fine_setting,
-                static_cast<size_t>(min_inliers));
+                *snap.gicp_map, *source, fine_init_T, fine_setting, min_inlier_percent);
 
             // Write result back under the graph lock.
             profile_scope("graph_update");
@@ -1200,8 +1275,8 @@ void GicpSlamNode::lcThreadFunc() {
                     information = lidar_utils::embedXYYawInfo(cov_3.inverse().eval());
                 }
                 graph_->addLoopClosureEdge(new_id, snap.id, delta, information);
-                HB_INFO(this, "Loop closure: node {} -> {} ({} inliers)", new_id, snap.id,
-                        result->num_inliers);
+                HB_INFO(this, "Loop closure: node {} -> {} (inliers %: {:.2f} )", new_id, snap.id,
+                        result->inlier_percent);
                 graph_->optimize(ceres_max_iter);
                 updateMapOdomTf();
                 publishGraphMarkers(now());
@@ -1226,6 +1301,285 @@ void GicpSlamNode::lcThreadFunc() {
     }
 }
 
+void GicpSlamNode::initThreadFunc() {
+    HB_INFO(this, "Started initialization thread to register with existing map.");
+    ScanContextParams sc_params;
+    sc_params.n_rings    = sc_n_rings_;
+    sc_params.n_sectors  = sc_n_sectors_;
+    sc_params.max_radius = sc_max_radius_;
+
+    small_gicp::RegistrationSetting gicp_setting;
+    gicp_setting.type = small_gicp::RegistrationSetting::VGICP;
+    gicp_setting.max_correspondence_distance = gicp_max_correspondence_;
+    gicp_setting.max_iterations = gicp_max_iterations_;
+    gicp_setting.num_threads = num_threads_;
+
+    while (true) {
+        uint64_t live_id;
+        small_gicp::PointCloud::Ptr live_cloud;
+
+        // 1. Wait for a new live node
+        {
+            std::unique_lock<std::mutex> lock(init_mutex_);
+            init_cv_.wait(lock, [this] { return !init_queue_.empty() || !init_running_; });
+            if (!init_running_ && init_queue_.empty()) return;
+
+            live_id = init_queue_.front().first;
+            live_cloud = std::move(init_queue_.front().second);
+            init_queue_.pop();
+        }
+
+        // 2. Compute Scan Context for the new live node
+        auto live_sc = buildDescriptor(*live_cloud, sc_params);
+
+        // 3. Collect and lock loaded node descriptors
+        std::vector<std::pair<uint64_t, ScanContextDescriptor>> loaded_descriptors;
+        std::vector<uint64_t> current_live_ids;
+        {
+            std::lock_guard<std::mutex> lock(graph_mutex_);
+            for (const auto& [id, node] : graph_->nodes()) {
+                if (node.is_loaded && node.sc_descriptor) {
+                    loaded_descriptors.emplace_back(id, *node.sc_descriptor);
+                } else if (!node.is_loaded) {
+                    current_live_ids.push_back(id);
+                }
+            }
+        }
+
+        // 4. Pre-filter using Ring Keys (L1 distance)
+        HB_DEBUG(this, "Pre-filtering potential map anchors using ring key distance ... ");
+        std::vector<std::pair<float, uint64_t>> ring_key_scores;
+        for (const auto& [id, sc] : loaded_descriptors) {
+            float dist = ringKeyDistance(live_sc.ring_key, sc.ring_key);
+            ring_key_scores.emplace_back(dist, id);
+        }
+        std::sort(ring_key_scores.begin(), ring_key_scores.end());
+        size_t top_k = std::min<size_t>(init_top_k_candidates_, ring_key_scores.size());
+        HB_DEBUG(this, "ring_key_scores: {}", ring_key_scores);
+
+        // 5. Full descriptor comparison on top-K
+        HB_DEBUG(this, "Calculating full scan context filter descriptor distances ... ");
+        struct Candidate { uint64_t map_id; float score; int shift; };
+        std::vector<Candidate> sc_candidates;
+        for (size_t i = 0; i < top_k; ++i) {
+            uint64_t map_id = ring_key_scores[i].second;
+            auto it = std::find_if(loaded_descriptors.begin(), loaded_descriptors.end(),
+                                   [map_id](const auto& pair) { return pair.first == map_id; });
+
+            auto [dist, shift] = descriptorDistance(live_sc, it->second);
+            HB_DEBUG(this, "  {}: dist={:.2f} shift={} ({})", map_id, dist, shift, dist <= init_sc_reject_threshold_ ? "accept" : "reject");
+            if (dist <= init_sc_reject_threshold_) {
+                sc_candidates.push_back({map_id, dist, shift});
+            }
+        }
+
+        std::sort(sc_candidates.begin(), sc_candidates.end(),
+                  [](const Candidate& a, const Candidate& b) { return a.score < b.score; });
+        size_t top_m = std::min<size_t>(init_top_m_gicp_, sc_candidates.size());
+
+        // 6. Generate Hypotheses via GICP
+        HB_DEBUG(this, "Evaluating best scan context candidates unsing GICP ...");
+        for (size_t i = 0; i < top_m; ++i) {
+            uint64_t map_id = sc_candidates[i].map_id;
+            int shift = sc_candidates[i].shift;
+
+            // Initial guess: just the yaw rotation derived from the column shift
+            double yaw_guess = static_cast<double>(shift) / sc_n_sectors_ * 2.0 * M_PI;
+            Eigen::Isometry3d init_T = Eigen::Isometry3d::Identity();
+            init_T.linear() = Eigen::AngleAxisd(yaw_guess, Eigen::Vector3d::UnitZ()).toRotationMatrix();
+
+            small_gicp::GaussianVoxelMap::Ptr map_gicp_map;
+            Eigen::Isometry3d T_map_node, T_live_node;
+            {
+                std::lock_guard<std::mutex> lock(graph_mutex_);
+                if (!graph_->hasNode(map_id) || !graph_->hasNode(live_id)) continue;
+
+                map_gicp_map = graph_->getNode(map_id).gicp_map;
+                T_map_node = lidar_utils::poseToIsometry(*graph_->getNode(map_id).pose);
+                T_live_node = lidar_utils::poseToIsometry(*graph_->getNode(live_id).pose);
+            }
+            if (!map_gicp_map) {
+                HB_DEBUG(this, "  skipping {} -> {} GICP eval: {} missing gaussian voxel map.",
+                         live_id, map_id, map_id);
+                continue;
+            }
+
+            auto gicp_result = lidar_utils::registerRaw(*map_gicp_map, *live_cloud, init_T,
+                                                        gicp_setting);
+            HB_DEBUG(this, "  checking {} -> {}\n"
+                           "    converged: {}\n"
+                           "    error: {:.2f}\n"
+                           "    inlier %: {:.2f}",
+                     live_id, map_id, gicp_result.converged, gicp_result.error,
+                     gicp_result.inlier_percent);
+
+            if (gicp_result.converged && gicp_result.inlier_percent >= init_min_inlier_percent_) {
+                Eigen::Isometry3d T_seed_verified = gicp_result.T_target_source;
+
+                // T_map_live_subgraph = T_map_m * T_seed_map_live * T_live_j_live_subgraph.inverse()
+                Eigen::Isometry3d T_map_live_sub = T_map_node * T_seed_verified * T_live_node.inverse();
+
+                // Merge into existing hypotheses
+                bool merged = false;
+                for (auto& hyp : hypotheses_) {
+                    double t_diff = (hyp.T_map_live_subgraph.translation() - T_map_live_sub.translation()).norm();
+                    double r_diff = Eigen::AngleAxisd(hyp.T_map_live_subgraph.linear().transpose() * T_map_live_sub.linear()).angle();
+
+                    if (t_diff < init_merge_trans_threshold_ && std::abs(r_diff) < init_merge_rot_threshold_) {
+                        // Equivalent hypothesis. Keep the one with the better inlier count/quality.
+                        // For simplicity, we just keep the first one found, but we could update it.
+                        merged = true;
+                        HB_DEBUG(this, "  merging {} -> {} hypothesis to existing {} -> {} hypothesis",
+                                 live_id, map_id, hyp.seed_live_id, hyp.seed_map_id);
+
+                        break;
+                    }
+                }
+
+                if (!merged) {
+                    HB_DEBUG(this, "  creating {} -> {} hypothesis", live_id, map_id);
+                    InitHypothesis hyp;
+                    hyp.T_map_live_subgraph = T_map_live_sub;
+                    hyp.seed_live_id = live_id;
+                    hyp.seed_map_id = map_id;
+                    hyp.T_seed_verified = T_seed_verified;
+                    hyp.seed_information = gicp_result.information;
+                    hypotheses_.push_back(hyp);
+                }
+            }
+            else {
+                HB_DEBUG(this, "  rejecting {} -> {} hypothesis", live_id, map_id);
+            }
+        }
+
+        // 7. Re-score all hypotheses using all live nodes
+        for (auto& hyp : hypotheses_) {
+            hyp.supporters = 0;
+            hyp.contradictors = 0;
+            int evaluated = 0;
+
+            for (uint64_t k_id : current_live_ids) {
+                Eigen::Isometry3d T_live_k;
+                small_gicp::PointCloud::Ptr cloud_k;
+                {
+                    std::lock_guard<std::mutex> lock(graph_mutex_);
+                    if (!graph_->hasNode(k_id)) continue;
+                    T_live_k = lidar_utils::poseToIsometry(*graph_->getNode(k_id).pose);
+                    // Extract cloud (in a real implementation you might cache these in the thread to avoid re-extracting)
+                    cloud_k = lidar_utils::extractSourceCloud(*graph_->getNode(k_id).leaf_map, 1, num_threads_);
+                }
+
+                Eigen::Isometry3d T_map_live_k = hyp.T_map_live_subgraph * T_live_k;
+
+                // Find nearest map node
+                uint64_t nearest_map_id = 0;
+                double min_dist = lc_search_radius_ + 1.0;
+                small_gicp::GaussianVoxelMap::Ptr nearest_gicp_map;
+                Eigen::Isometry3d T_map_m;
+
+                {
+                    std::lock_guard<std::mutex> lock(graph_mutex_);
+                    for (const auto& [m_id, m_node] : graph_->nodes()) {
+                        if (!m_node.is_loaded) continue;
+                        Eigen::Isometry3d T_map_m_cand = lidar_utils::poseToIsometry(*m_node.pose);
+                        double dist = (T_map_m_cand.translation().head<2>() - T_map_live_k.translation().head<2>()).norm();
+
+                        if (dist < min_dist) {
+                            min_dist = dist;
+                            nearest_map_id = m_id;
+                            nearest_gicp_map = m_node.gicp_map;
+                            T_map_m = T_map_m_cand;
+                        }
+                    }
+                }
+
+                if (min_dist <= lc_search_radius_ && nearest_gicp_map) {
+                    evaluated++;
+                    // Transform live node k into the local frame of map node m
+                    Eigen::Isometry3d T_m_k = T_map_m.inverse() * T_map_live_k;
+                    size_t overlap_inliers = lidar_utils::countOverlapInliers(
+                        *cloud_k, T_m_k, *nearest_gicp_map, gicp_max_correspondence_);
+                    double overlap_inlier_percent =
+                        static_cast<double>(overlap_inliers /  cloud_k->size());
+                    if (overlap_inliers >= static_cast<size_t>(init_min_inlier_percent_)) {
+                        hyp.supporters++;
+                    } else {
+                        hyp.contradictors++;
+                    }
+                }
+            }
+
+            if (evaluated == 0) {
+                hyp.aggregate_score = 0.0f;
+            } else {
+                hyp.aggregate_score = static_cast<float>(hyp.supporters - init_contradiction_penalty_ * hyp.contradictors) / evaluated;
+            }
+        }
+
+        // 8. Select Best and Transition
+        std::sort(hypotheses_.begin(), hypotheses_.end(),
+                  [](const InitHypothesis& a, const InitHypothesis& b) { return a.aggregate_score > b.aggregate_score; });
+
+        if (!hypotheses_.empty()) {
+            const auto& best_hyp = hypotheses_[0];
+            float score_best = best_hyp.aggregate_score;
+            float score_second = hypotheses_.size() > 1 ? hypotheses_[1].aggregate_score : 0.0f;
+            float gap = score_best - score_second;
+
+            std::lock_guard<std::mutex> lock(graph_mutex_);
+
+            if (score_best >= init_accept_threshold_ && gap >= init_gap_threshold_) {
+                // FOUND Transition
+                init_state_ = InitState::FOUND;
+
+                // 1. Rigidly snap the live graph to the global map frame
+                graph_->transformLiveNodes(best_hyp.T_map_live_subgraph);
+
+                // 2. Clear provisional logic entirely
+                graph_->clearProvisionalEdges();
+                {
+                    std::lock_guard<std::mutex> tf_lock(tf_mutex_);
+                    T_provisional_offset_ = Eigen::Isometry3d::Identity();
+                }
+
+                // 3. Add the REAL structural edge
+                Pose6d delta = lidar_utils::isometryToPose(best_hyp.T_seed_verified.inverse());
+                graph_->addLoopClosureEdge(best_hyp.seed_live_id, best_hyp.seed_map_id, delta, best_hyp.seed_information);
+
+                if (!localization_only_) graph_->unlockLoadedNodes();
+
+                // 4. Optimize - Ceres now does a tiny, harmless local relaxation!
+                graph_->optimize(ceres_max_iterations_);
+                updateMapOdomTf();
+                publish_heavy_pending_ = true;
+
+                HB_INFO(this, "Global localization FOUND! Anchored live graph to map node {}.", best_hyp.seed_map_id);
+                init_running_ = false;
+                return;
+            }
+            else if (score_best >= init_partial_threshold_) {
+                // PARTIAL Transition
+                init_state_ = InitState::PARTIAL;
+
+                // We keep the provisional edge strictly for visualization/debugging
+                // in RViz, but Ceres will ignore it entirely.
+                graph_->clearProvisionalEdges();
+                Pose6d delta = lidar_utils::isometryToPose(best_hyp.T_seed_verified.inverse());
+                graph_->addProvisionalEdge(best_hyp.seed_live_id, best_hyp.seed_map_id, delta, best_hyp.seed_information);
+
+                // Speculative TF Update
+                {
+                    std::lock_guard<std::mutex> tf_lock(tf_mutex_);
+                    T_provisional_offset_ = best_hyp.T_map_live_subgraph;
+                }
+                updateMapOdomTf();
+
+                HB_INFO_THROTTLE(this, get_clock(), 5000, "Initialization PARTIAL: best score {:.2f} (gap {:.2f})", score_best, gap);
+            }
+        }
+    }
+}
+
 // ---------------------------------------------------------------------------
 // Publishing
 // ---------------------------------------------------------------------------
@@ -1240,7 +1594,12 @@ void GicpSlamNode::updateMapOdomTf() {
         lidar_utils::poseToIsometry(*graph_->getNode(latest_node_id_).pose);
 
     std::lock_guard<std::mutex> lock(tf_mutex_);
-    T_map_odom_ = T_map_node_opt * latest_node_anchor_odom_pose_.inverse();
+    if (init_state_ == InitState::PARTIAL) {
+        // T_node_opt is relative to live graph origin. Apply speculative global offset.
+        T_map_odom_ = T_provisional_offset_ * T_map_node_opt * latest_node_anchor_odom_pose_.inverse();
+    } else {
+        T_map_odom_ = T_map_node_opt * latest_node_anchor_odom_pose_.inverse();
+    }
 }
 
 void GicpSlamNode::broadcastMapOdomTf() {

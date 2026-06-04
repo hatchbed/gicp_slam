@@ -58,6 +58,8 @@ public:
     // Node management
     // -------------------------------------------------------------------------
 
+    void removeNode(uint64_t id);
+
     // Add a node with its two local map structures (both in node-local frame).
     // In 2D mode, z/roll/pitch in pose are forced to zero before storing.
     uint64_t addNode(
@@ -79,6 +81,8 @@ public:
 
     const std::unordered_map<uint64_t, MapNode>& nodes() const { return nodes_; }
     const std::vector<MapEdge>& edges() const { return edges_; }
+
+    void transformLiveNodes(const Eigen::Isometry3d& transform);
 
     // -------------------------------------------------------------------------
     // Edge management
@@ -189,6 +193,11 @@ public:
     double gicpVoxelSize() const { return gicp_voxel_size_; }
     const LcAttemptsMap& loopClosureAttempts() const { return lc_attempts_; }
 
+    // Run a self-calibration pass over loaded static nodes to evaluate
+    // the angular accuracy and detect environmental symmetry/degeneracy.
+    void evaluateScanContextPerformance(double eval_radius, int n_sectors,
+        double reject_threshold);
+
 private:
     void addEdge(EdgeType type, uint64_t from, uint64_t to,
                  const Pose6d& delta, const Info6d& information);
@@ -207,6 +216,7 @@ private:
     uint64_t next_id_ = 0;
     uint64_t latest_id_ = 0;
 
+    bool loaded_graph_connected_ = false;
     bool localization_only_ = false;
     std::deque<uint64_t> temp_node_ids_;  // ordered oldest-first
 

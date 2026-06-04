@@ -123,6 +123,8 @@ private:
         const rclcpp::Time& scan_stamp,
         const small_gicp::PointCloud::Ptr& cloud_base);
 
+    void createStartupProvisionalNode(const rclcpp::Time& scan_stamp);
+
     // Background loop closure thread. Dequeues (node_id, source_cloud) work
     // items, snapshots candidate data under graph_mutex_, runs GICP without the
     // lock, then re-acquires graph_mutex_ to write results.
@@ -221,7 +223,7 @@ private:
     double gicp_max_correspondence_ = 1.0;
 
     // Lidar odometry quality gates
-    int    min_inliers_threshold_    = 50;      // min GICP inliers
+    double odom_min_inlier_percent_  = 80.0;    // min GICP inlier percent
     double max_condition_number_     = 1000.0;  // max H condition number
     double odom_mahal_confidence_    = 0.99;    // confidence level[0.0, 1.0] for the Mahalanobis
                                                 // distance gate to reject bad GICP matches.
@@ -232,17 +234,17 @@ private:
     double cov_noise_floor_m_          = 0.01;
     double cov_noise_floor_deg_        = 0.05;
     double lc_search_radius_           = 10.0;
-    int    lc_min_inliers_             = 100;
+    double lc_min_inlier_percent_      = 80.0;
     double lc_attempt_trans_threshold_ = 1.0;  // [m]
     double lc_attempt_rot_threshold_   = 0.5;  // [rad]
 
     // Multi-resolution loop closure: coarse stage parameters.
     // The coarse stage runs first with a larger cell map and wider correspondence
     // distance to improve the initial guess before the fine-stage registration.
-    double lc_coarse_cell_size_    = 1.0;   // [m] GaussianVoxelMap cell size
-    double lc_coarse_corr_dist_    = 3.0;   // [m] max correspondence distance
-    int    lc_coarse_max_iter_     = 15;    // max GICP iterations
-    int    lc_coarse_min_inliers_  = 20;    // min inliers to pass coarse stage
+    double lc_coarse_cell_size_           = 1.0;   // [m] GaussianVoxelMap cell size
+    double lc_coarse_corr_dist_           = 3.0;   // [m] max correspondence distance
+    int    lc_coarse_max_iter_            = 15;    // max GICP iterations
+    double lc_coarse_min_inlier_percent_  = 20;
 
     int    ceres_max_iterations_   = 100;
     int    max_temp_nodes_         = 20;
@@ -260,7 +262,7 @@ private:
     int    init_top_m_gicp_            = 5;     // top-M descriptor matches to attempt GICP
     double init_merge_trans_threshold_ = 1.0;   // [m] max translation diff to merge hypotheses
     double init_merge_rot_threshold_   = 0.2;   // [rad] max rotation diff to merge hypotheses
-    int    init_overlap_min_inliers_   = 30;    // inlier count for positive overlap vote
+    int    init_min_inlier_percent_    = 80.0;  // inlier percent for positive overlap vote
     double init_contradiction_penalty_ = 2.0;   // weight applied to contradicting live nodes
     double init_partial_threshold_     = 0.3;   // aggregate score to enter PARTIAL state
     double init_accept_threshold_      = 0.6;   // aggregate score to attempt FOUND transition
@@ -275,9 +277,13 @@ private:
     // Initialization state; NONE when no map was loaded at startup.
     InitState init_state_ = InitState::NONE;
 
+    std::optional<uint64_t> startup_provisional_id_;
+
     // Live candidate alignments accumulated by the init thread.
     // Persists across queue items until FOUND or a manual reset.
     std::vector<InitHypothesis> hypotheses_;
+
+    Eigen::Isometry3d T_provisional_offset_ = Eigen::Isometry3d::Identity();
 
     // Current map -> odom correction; updated after each graph optimization and
     // broadcast as the map -> odom TF.

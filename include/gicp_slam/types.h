@@ -56,6 +56,7 @@ enum class EdgeType {
 // Initialization state for localization against a loaded map.
 enum class InitState {
     NONE,       // no loaded map; system runs in normal SLAM mode
+    STARTUP,    // loaded map present; waiting for first lidar scan
     SEARCHING,  // loaded map present; no correspondence found yet
     PARTIAL,    // provisional correspondence found; low confidence or ambiguous
     FOUND       // high-confidence correspondence confirmed; graphs connected
@@ -87,6 +88,17 @@ static constexpr int k2dLockedDims[] = {kPoseIdxZ, kPoseIdxRX, kPoseIdxRY};
 
 using Pose6d = std::array<double, kPoseDim>;
 using Info6d = Eigen::Matrix<double, kPoseDim, kPoseDim>;
+
+// Result of a GICP registration attempt.
+struct RegistrationResult {
+    Eigen::Isometry3d T_target_source = Eigen::Isometry3d::Identity();
+    // 6x6 information matrix from the GICP Hessian (H = J^T * J)
+    Info6d information = Info6d::Zero();
+    bool converged = false;
+    size_t num_inliers = 0;
+    double inlier_percent = 0.0;
+    double error = 0.0;
+};
 
 // A node in the pose graph representing a local map accumulated over a
 // segment of robot travel.

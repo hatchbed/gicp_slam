@@ -37,6 +37,7 @@
 #include <ceres/ceres.h>
 #include <ceres/manifold.h>
 #include <gicp_slam/ceres_factors.h>
+#include <gicp_slam/lidar_utils.h>
 #include <hatchbed_common/logging.h>
 
 namespace gicp_slam {
@@ -51,6 +52,27 @@ SlamGraph::SlamGraph(double leaf_voxel_size, double gicp_voxel_size, bool mode_3
 // ---------------------------------------------------------------------------
 // Node management
 // ---------------------------------------------------------------------------
+
+void SlamGraph::removeNode(uint64_t id) {
+    removeEdgesFor(id);
+    removeAttemptsFor(id);
+    nodes_.erase(id);
+
+    // Remove from the temporary list if present
+    temp_node_ids_.erase(
+        std::remove(temp_node_ids_.begin(), temp_node_ids_.end(), id),
+        temp_node_ids_.end());
+
+    // Recalculate latest_id_ if we just deleted the latest node
+    if (latest_id_ == id) {
+        latest_id_ = 0;
+        for (const auto& [nid, _] : nodes_) {
+            if (nid > latest_id_) {
+                latest_id_ = nid;
+            }
+        }
+    }
+}
 
 uint64_t SlamGraph::addNode(
     const Pose6d& pose,
@@ -123,6 +145,22 @@ void SlamGraph::insertLoadedNode(
     }
 }
 
+void SlamGraph::transformLiveNodes(const Eigen::Isometry3d& transform) {
+    for (auto& [id, node] : nodes_) {
+        if (!node.is_loaded) {
+            Eigen::Isometry3d current_pose = lidar_utils::poseToIsometry(*node.pose);
+            Eigen::Isometry3d new_pose = transform * current_pose;
+            *node.pose = lidar_utils::isometryToPose(new_pose);
+
+            if (!mode_3d_) {
+                (*node.pose)[kPoseIdxZ]  = 0.0;
+                (*node.pose)[kPoseIdxRX] = 0.0;
+                (*node.pose)[kPoseIdxRY] = 0.0;
+            }
+        }
+    }
+}
+
 // ---------------------------------------------------------------------------
 // Edge management
 // ---------------------------------------------------------------------------
@@ -134,7 +172,25 @@ void SlamGraph::addOdometryEdge(
 
 void SlamGraph::addLoopClosureEdge(
     uint64_t from, uint64_t to, const Pose6d& delta, const Info6d& information) {
+
+    auto from_it = nodes_.find(from);
+    if (from_it == nodes_.end()) {
+        HB_WARN("graph", "Failed to add loop closure {} -> {}:  Node {} not found.",
+                from, to, from);
+    }
+
+    auto to_it = nodes_.find(to);
+    if (to_it == nodes_.end()) {
+        HB_WARN("graph", "Failed to add loop closure {} -> {}:  Node {} not found.",
+                from, to, to);
+    }
+
     addEdge(EdgeType::LOOP_CLOSURE, from, to, delta, information);
+
+    // Update the connection state of the loaded map nodes since this edge bridges them.
+    if (from_it->second.is_loaded != to_it->second.is_loaded) {
+        loaded_graph_connected_ = true;
+    }
 }
 
 void SlamGraph::addProvisionalEdge(
@@ -161,6 +217,7 @@ void SlamGraph::addEdge(
     edge.information = information;
     edges_.push_back(std::move(edge));
 }
+
 
 // ---------------------------------------------------------------------------
 // Localization-only mode
@@ -287,12 +344,12 @@ void SlamGraph::optimize(int max_iterations) {
 
     // All edge constraints are relative. Any connected component that contains
     // no static node has gauge freedom and can slide/rotate freely.
-    // BFS from all static nodes over all edges (including PROVISIONAL, which
-    // provide a soft anchor sufficient to suppress gauge freedom) to find which
-    // nodes are reachable. For each remaining floating component, fix its oldest
-    // node with a hard pin.
+    // BFS from all static nodes over all edges to find which nodes are reachable.
+    // Excluding PROVISIONAL edges here ensures the live graph is recognized
+    // as floating/disconnected pre-FOUND, allowing its oldest node to be pinned.
     std::unordered_map<uint64_t, std::vector<uint64_t>> adj;
     for (const auto& edge : edges_) {
+        if (edge.type == EdgeType::PROVISIONAL) continue; // <-- EXCLUDE PROVISIONAL
         adj[edge.from_id].push_back(edge.to_id);
         adj[edge.to_id].push_back(edge.from_id);
     }
@@ -351,6 +408,7 @@ void SlamGraph::optimize(int max_iterations) {
 
     // Add one residual block per edge
     for (const auto& edge : edges_) {
+        if (edge.type == EdgeType::PROVISIONAL) continue;
         if (!hasNode(edge.from_id) || !hasNode(edge.to_id)) continue;
 
         ceres::CostFunction* cost = mode_3d_
@@ -441,10 +499,15 @@ std::unordered_set<uint64_t> SlamGraph::connectedNonProvisional() const {
 std::vector<uint64_t> SlamGraph::findLoopClosureCandidates(
     uint64_t query_id, double xy_radius) const {
 
-    if (!hasNode(query_id)) return {};
+    const auto& query_node_it = nodes_.find(query_id);
+    if (query_node_it == nodes_.end()) {
+        HB_WARN("graph", "Failed to find loop closure candidates for {}:  Node not found",
+                query_id);
+        return {};
+    }
 
-    const double qx = (*nodes_.at(query_id).pose)[kPoseIdxX];
-    const double qy = (*nodes_.at(query_id).pose)[kPoseIdxY];
+    const double qx = (*query_node_it->second.pose)[kPoseIdxX];
+    const double qy = (*query_node_it->second.pose)[kPoseIdxY];
 
     // Exclude nodes already bound by a registered scan-match edge; odometry-only
     // connections are not excluded because the odom edge may be a DR fallback and
@@ -461,6 +524,13 @@ std::vector<uint64_t> SlamGraph::findLoopClosureCandidates(
     for (const auto& [id, node] : nodes_) {
         if (id >= query_id) continue;  // only check strictly older nodes
         if (adjacent.count(id)) continue;
+
+        // Skip checks between live and loaded nodes if the live nodes
+        // haven't been anchored yet.
+        if (!loaded_graph_connected_ && (query_node_it->second.is_loaded != node.is_loaded)) {
+            continue;
+        }
+
         const double dx = (*node.pose)[kPoseIdxX] - qx;
         const double dy = (*node.pose)[kPoseIdxY] - qy;
         if ((dx * dx + dy * dy) <= xy_radius * xy_radius) {
@@ -502,6 +572,114 @@ bool SlamGraph::wasAttempted(
         }
     }
     return false;
+}
+
+void SlamGraph::evaluateScanContextPerformance(double eval_radius, int n_sectors,
+                                               double reject_threshold)
+{
+    std::vector<uint64_t> loaded_ids;
+    for (const auto& [id, node] : nodes_) {
+        if (node.is_loaded && node.sc_descriptor) {
+            loaded_ids.push_back(id);
+        }
+    }
+
+    if (loaded_ids.size() < 2) {
+        HB_WARN("graph", "[sc_eval] Not enough loaded nodes with descriptors to evaluate.");
+        return;
+    }
+
+    HB_INFO("graph", "[sc_eval] Starting Scan Context self-calibration over {} loaded nodes...", loaded_ids.size());
+
+    double total_yaw_error_deg = 0.0;
+    int valid_comparison_count = 0;
+    int alias_warning_count = 0;
+
+    struct EvalRecord {
+        double physical_dist;
+        float sc_distance;
+        double yaw_error_deg;
+    };
+    std::vector<EvalRecord> records;
+
+    // Compare all pairs of loaded nodes
+    for (size_t i = 0; i < loaded_ids.size(); ++i) {
+        uint64_t id_i = loaded_ids[i];
+        const auto& node_i = nodes_.at(id_i);
+
+        Eigen::Isometry3d T_map_i = lidar_utils::poseToIsometry(*node_i.pose);
+        const auto& desc_i = *node_i.sc_descriptor;
+
+        for (size_t j = i + 1; j < loaded_ids.size(); ++j) {
+            uint64_t id_j = loaded_ids[j];
+            const auto& node_j = nodes_.at(id_j);
+
+            Eigen::Isometry3d T_map_j = lidar_utils::poseToIsometry(*node_j.pose);
+            const auto& desc_j = *node_j.sc_descriptor;
+
+            // Calculate actual physical displacement
+            Eigen::Isometry3d T_i_j = T_map_i.inverse() * T_map_j;
+            double physical_dist = T_i_j.translation().head<2>().norm();
+
+            // Evaluate descriptor distance and best yaw shift
+            auto [sc_distance, shift] = descriptorDistance(desc_i, desc_j);
+
+            // Compute ground truth yaw angle from rotation matrix
+            double yaw_gt = std::atan2(T_i_j.linear()(1, 0), T_i_j.linear()(0, 0));
+            if (yaw_gt < 0) yaw_gt += 2.0 * M_PI;
+
+            // Compute Scan Context implied yaw angle from column shift
+            double yaw_sc = static_cast<double>(shift) / n_sectors * 2.0 * M_PI;
+
+            // Calculate angular error, normalized to [-pi, pi]
+            double yaw_diff = yaw_gt - yaw_sc;
+            double yaw_error = std::atan2(std::sin(yaw_diff), std::cos(yaw_diff));
+            double yaw_error_deg = std::abs(yaw_error) * 180.0 / M_PI;
+
+            // 1. Analyze close neighbors (within evaluation radius)
+            if (physical_dist <= eval_radius) {
+                records.push_back({physical_dist, sc_distance, yaw_error_deg});
+                total_yaw_error_deg += yaw_error_deg;
+                valid_comparison_count++;
+            }
+
+            // 2. Analyze distant nodes for Geometric Aliasing (Symmetry warning)
+            if (physical_dist > 15.0 && sc_distance < reject_threshold) {
+                alias_warning_count++;
+                HB_WARN("graph", "[sc_eval] Environmental Symmetry Warning: "
+                              "Node {} and Node {} are physically {:.1f}m apart "
+                              "but share a highly similar Scan Context (distance: {:.3f}).",
+                        id_i, id_j, physical_dist, sc_distance);
+            }
+        }
+    }
+
+    // Report aggregate stats
+    if (valid_comparison_count > 0) {
+        double avg_yaw_error = total_yaw_error_deg / valid_comparison_count;
+
+        // Find best SC threshold by looking at neighbors within 3.0m
+        double max_neighbor_sc_dist = 0.0;
+        int neighbor_count = 0;
+        for (const auto& rec : records) {
+            if (rec.physical_dist <= 3.0) {
+                max_neighbor_sc_dist = std::max<double>(max_neighbor_sc_dist, rec.sc_distance);
+                neighbor_count++;
+            }
+        }
+
+        HB_INFO("graph", "[sc_eval] Evaluation Complete.");
+        HB_INFO("graph", "  - Avg Yaw Estimation Error: {:.2f} degrees (Sector Resolution: {:.2f} degrees)",
+                avg_yaw_error, 360.0 / n_sectors);
+        HB_INFO("graph", "  - Tested Neighbors (within {:.1f}m): {}", eval_radius, valid_comparison_count);
+        if (neighbor_count > 0) {
+            HB_INFO("graph", "  - Maximum SC distance for true neighbors (within 3.0m): {:.3f}", max_neighbor_sc_dist);
+            HB_INFO("graph", "  - Suggested 'init_sc_reject_threshold': {:.3f}", std::min(0.60, max_neighbor_sc_dist + 0.10));
+        }
+        HB_INFO("graph", "  - Symmetric Alias Hotspots Detected: {}", alias_warning_count);
+    } else {
+        HB_INFO("graph", "[sc_eval] No neighboring node pairs found within {:.1f}m to evaluate.", eval_radius);
+    }
 }
 
 }  // namespace gicp_slam
