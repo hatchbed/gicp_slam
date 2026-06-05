@@ -937,9 +937,10 @@ void GicpSlamNode::resetAnchor(
     consecutive_failures_ = 0;
 
     // Seed the leaf map with the first pre-voxelized frame for node accumulation.
+    small_gicp::PointCloud::Ptr slam_frame;
     {
         profile_scope("slam_seed");
-        auto slam_frame = (num_threads_ > 1)
+        slam_frame = (num_threads_ > 1)
             ? small_gicp::voxelgrid_sampling_tbb(*cloud_base, slam_frame_voxel_size_)
             : small_gicp::voxelgrid_sampling(*cloud_base, slam_frame_voxel_size_);
         current_leaf_map_->insert(*slam_frame, Eigen::Isometry3d::Identity());
@@ -950,9 +951,8 @@ void GicpSlamNode::resetAnchor(
     // in whichever profiler frame is currently active.
     buildAnchorMap(*cloud_base);
 
-    if (init_state_ == InitState::STARTUP && graph_->nodeCount() > 0)
-    {
-        createStartupProvisionalNode(scan_stamp);
+    if (init_state_ == InitState::STARTUP && graph_->nodeCount() > 0) {
+        createStartupProvisionalNode(scan_stamp, slam_frame);
         init_state_ = InitState::SEARCHING;
     }
 
@@ -1105,8 +1105,17 @@ void GicpSlamNode::createNewNode(
     HB_INFO(this, "Node {} profile:{}", new_id, profile::get());
 }
 
-void GicpSlamNode::createStartupProvisionalNode(const rclcpp::Time& scan_stamp) {
-    auto source_cloud = lidar_utils::extractSourceCloud(*current_leaf_map_, slam_map_knn_, num_threads_);
+void GicpSlamNode::createStartupProvisionalNode(
+    const rclcpp::Time& scan_stamp,
+    const small_gicp::PointCloud::Ptr& slam_frame)
+{
+    // Build an independent leaf map from the pre-voxelized seed frame so the
+    // provisional node has no aliasing with the live accumulator (current_leaf_map_).
+    auto own_leaf_map = lidar_utils::makeVoxelMap(
+        slam_map_voxel_size_, slam_frame_voxel_size_ * slam_frame_voxel_size_);
+    own_leaf_map->insert(*slam_frame, Eigen::Isometry3d::Identity());
+
+    auto source_cloud = lidar_utils::extractSourceCloud(*own_leaf_map, slam_map_knn_, num_threads_);
     auto gicp_map = lidar_utils::buildGicpMap(*source_cloud, slam_map_cell_size_);
     auto coarse_gicp_map = lidar_utils::buildGicpMap(*source_cloud, lc_coarse_cell_size_);
 
@@ -1117,7 +1126,7 @@ void GicpSlamNode::createStartupProvisionalNode(const rclcpp::Time& scan_stamp) 
         const Eigen::Isometry3d T_map_node = T_map_odom_ * T_odom_anchor_;
         Pose6d pose = lidar_utils::isometryToPose(T_map_node);
 
-        new_id = graph_->addNode(pose, current_leaf_map_, gicp_map);
+        new_id = graph_->addNode(pose, own_leaf_map, gicp_map);
         graph_->getNode(new_id).coarse_gicp_map = coarse_gicp_map;
 
         latest_node_id_ = new_id;

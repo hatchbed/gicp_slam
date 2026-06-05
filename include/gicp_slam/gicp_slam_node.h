@@ -127,7 +127,8 @@ private:
         const rclcpp::Time& scan_stamp,
         const small_gicp::PointCloud::Ptr& cloud_base);
 
-    void createStartupProvisionalNode(const rclcpp::Time& scan_stamp);
+    void createStartupProvisionalNode(const rclcpp::Time& scan_stamp,
+                                       const small_gicp::PointCloud::Ptr& slam_frame);
 
     // Background loop closure thread. Dequeues (node_id, source_cloud) work
     // items, snapshots candidate data under graph_mutex_, runs GICP without the
