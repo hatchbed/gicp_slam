@@ -383,7 +383,9 @@ bool saveToFile(const std::string& path, const SlamGraph& graph) {
             std::vector<double>   att_matrices;
 
             for (const auto& [from_id, inner] : attempts) {
+                if (!save_set.count(from_id)) continue;
                 for (const auto& [to_id, transforms] : inner) {
+                    if (!save_set.count(to_id)) continue;
                     for (const Eigen::Isometry3d& T : transforms) {
                         att_from.push_back(from_id);
                         att_to.push_back(to_id);
