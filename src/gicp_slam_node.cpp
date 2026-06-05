@@ -1738,7 +1738,7 @@ void GicpSlamNode::checkPubTimeout() {
 
         {
             std::lock_guard<std::mutex> lock(lc_mutex_);
-            lc_queue_.emplace(-1, nullptr);
+            lc_queue_.emplace(LC_WAKEUP_SENTINEL, nullptr);
         }
         lc_cv_.notify_one();
     }

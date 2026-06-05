@@ -30,6 +30,7 @@
 
 #include <atomic>
 #include <condition_variable>
+#include <limits>
 #include <memory>
 #include <mutex>
 #include <optional>
@@ -403,6 +404,9 @@ private:
     // broadcastMapOdomTf() acquires it directly (timer callback).
     std::mutex graph_mutex_;
     std::mutex tf_mutex_;
+
+    // Sentinel node ID pushed to lc_queue_ to wake the LC thread without new work.
+    static constexpr uint64_t LC_WAKEUP_SENTINEL = std::numeric_limits<uint64_t>::max();
 
     // Work queue fed by createNewNode() and drained by lcThreadFunc().
     // Each item is (new_node_id, preprocessed_source_cloud).
