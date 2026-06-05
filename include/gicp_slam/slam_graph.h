@@ -98,9 +98,9 @@ public:
         const Pose6d& delta, const Info6d& information);
 
     // Add or remove a single speculative correspondence edge used during
-    // initialization. Included in Ceres so live nodes are pulled toward their
-    // predicted positions; loaded nodes are unaffected because they are static.
-    // At most one provisional edge exists at a time.
+    // initialization. Excluded from Ceres optimization and from graph connectivity
+    // checks (save BFS, temp node eviction). Used only for speculative TF broadcast
+    // and visualization. At most one provisional edge exists at a time.
     void addProvisionalEdge(
         uint64_t from, uint64_t to,
         const Pose6d& delta, const Info6d& information);
