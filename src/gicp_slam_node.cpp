@@ -402,6 +402,12 @@ void GicpSlamNode::onInit() {
 }
 
 GicpSlamNode::~GicpSlamNode() {
+    init_running_ = false;
+    init_cv_.notify_all();
+    if (init_thread_.joinable()) {
+        init_thread_.join();
+    }
+
     lc_running_ = false;
     lc_cv_.notify_all();
     if (lc_thread_.joinable()) {
