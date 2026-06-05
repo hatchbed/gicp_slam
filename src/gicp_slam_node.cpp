@@ -1059,7 +1059,12 @@ void GicpSlamNode::createNewNode(
         has_prev_node_lidar_odom_   = true;
 
         if (graph_->isLocalizationOnly()) {
-            graph_->trimTempNodes(max_temp_nodes_);
+            // Strict eviction (no BFS check) when the live graph has no real edges
+            // to the loaded static subgraph yet; the BFS check would block all
+            // evictions because no temp node is reachable from the loaded nodes.
+            const bool strict = (init_state_ == InitState::SEARCHING ||
+                                 init_state_ == InitState::PARTIAL);
+            graph_->trimTempNodes(max_temp_nodes_, strict);
         }
 
         graph_->optimize(ceres_max_iterations_);
@@ -1120,7 +1125,7 @@ void GicpSlamNode::createStartupProvisionalNode(const rclcpp::Time& scan_stamp) 
         startup_provisional_id_ = new_id;
 
         if (graph_->isLocalizationOnly()) {
-            graph_->trimTempNodes(max_temp_nodes_);
+            graph_->trimTempNodes(max_temp_nodes_, /*strict=*/true);
         }
 
         graph_->optimize(ceres_max_iterations_);
