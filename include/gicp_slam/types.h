@@ -31,15 +31,12 @@
 #include <array>
 #include <cstdint>
 #include <memory>
-#include <optional>
 
 #include <Eigen/Core>
 #include <Eigen/Geometry>
 #include <small_gicp/ann/flat_container.hpp>
 #include <small_gicp/ann/gaussian_voxelmap.hpp>
 #include <small_gicp/ann/incremental_voxelmap.hpp>
-
-#include <gicp_slam/scan_context.h>
 
 namespace gicp_slam {
 
@@ -111,10 +108,6 @@ struct MapNode {
     std::shared_ptr<Pose6d> pose = std::make_shared<Pose6d>();
     bool is_static = false;  // true once the node is part of the locked static map
     bool is_loaded = false;  // true for nodes loaded from file; false for live nodes
-
-    // Scan Context descriptor; populated at load time for loaded nodes.
-    // Empty for live nodes (descriptors are computed transiently in the init thread).
-    std::optional<ScanContextDescriptor> sc_descriptor;
 
     // Structure 1: Leaf voxelmap at leaf_voxel_size_.
     // Accumulated incrementally one frame at a time; points stored in the

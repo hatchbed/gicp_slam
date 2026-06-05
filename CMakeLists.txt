@@ -4,6 +4,7 @@ project(gicp_slam)
 find_package(ament_cmake REQUIRED)
 find_package(Boost REQUIRED)
 find_package(Ceres REQUIRED)
+find_package(OpenCV REQUIRED COMPONENTS core imgproc)
 find_package(Eigen3 REQUIRED)
 find_package(geometry_msgs REQUIRED)
 find_package(hatchbed_common REQUIRED)
@@ -14,6 +15,7 @@ find_package(rclcpp_components REQUIRED)
 find_package(sensor_msgs REQUIRED)
 find_package(small_gicp_vendor REQUIRED)
 find_package(small_gicp REQUIRED)
+find_package(std_msgs REQUIRED)
 find_package(std_srvs REQUIRED)
 find_package(TBB REQUIRED)
 find_package(tf2_eigen REQUIRED)
@@ -21,9 +23,9 @@ find_package(tf2_ros REQUIRED)
 find_package(visualization_msgs REQUIRED)
 
 add_library(${PROJECT_NAME} SHARED
+  src/bev_image.cpp
   src/gicp_slam_node.cpp
   src/lidar_utils.cpp
-  src/scan_context.cpp
   src/serialization.cpp
   src/slam_graph.cpp
   src/visualization.cpp
@@ -38,6 +40,7 @@ ament_target_dependencies(${PROJECT_NAME}
   nav_msgs
   rclcpp_components
   sensor_msgs
+  std_msgs
   std_srvs
   tf2_eigen
   tf2_ros
@@ -52,6 +55,7 @@ target_link_libraries(${PROJECT_NAME}
   hatchbed_common::logging
   hatchbed_common::pointcloud
   hdf5::hdf5_cpp
+  ${OpenCV_LIBS}
   rclcpp::rclcpp
   small_gicp::small_gicp
   TBB::tbb
@@ -83,6 +87,7 @@ ament_export_dependencies(
   rclcpp
   rclcpp_components
   sensor_msgs
+  std_msgs
   std_srvs
   tf2_eigen
   tf2_ros

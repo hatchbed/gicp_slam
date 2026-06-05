@@ -45,9 +45,9 @@ namespace gicp_slam {
 
 SlamGraph::Ptr loadFromFile(
     const std::string& path,
-    const ScanContextParams& sc_params,
     double slam_map_voxel_size,
     double slam_map_cell_size,
+    double lc_coarse_cell_size,
     int slam_map_knn,
     int num_threads) {
     try {
@@ -133,17 +133,16 @@ SlamGraph::Ptr loadFromFile(
                 }
 
                 small_gicp::GaussianVoxelMap::Ptr gicp_map;
+                small_gicp::GaussianVoxelMap::Ptr coarse_gicp_map;
                 if (num_points > 0) {
                     auto src = lidar_utils::extractSourceCloud(
                         *leaf_map, slam_map_knn, num_threads);
-                    gicp_map = lidar_utils::buildGicpMap(*src, slam_map_cell_size);
+                    gicp_map       = lidar_utils::buildGicpMap(*src, slam_map_cell_size);
+                    coarse_gicp_map = lidar_utils::buildGicpMap(*src, lc_coarse_cell_size);
                 }
 
                 graph->insertLoadedNode(id, pose, std::move(leaf_map), std::move(gicp_map));
-                if (raw_cloud) {
-                    graph->getNode(id).sc_descriptor =
-                        buildDescriptor(*raw_cloud, sc_params);
-                }
+                graph->getNode(id).coarse_gicp_map = std::move(coarse_gicp_map);
             }
         }
 

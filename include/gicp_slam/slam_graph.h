@@ -193,11 +193,6 @@ public:
     double gicpVoxelSize() const { return gicp_voxel_size_; }
     const LcAttemptsMap& loopClosureAttempts() const { return lc_attempts_; }
 
-    // Run a self-calibration pass over loaded static nodes to evaluate
-    // the angular accuracy and detect environmental symmetry/degeneracy.
-    void evaluateScanContextPerformance(double eval_radius, int n_sectors,
-        double reject_threshold);
-
 private:
     void addEdge(EdgeType type, uint64_t from, uint64_t to,
                  const Pose6d& delta, const Info6d& information);

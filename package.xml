@@ -10,6 +10,7 @@
   <buildtool_depend>ament_cmake</buildtool_depend>
 
   <depend>boost</depend>
+  <depend>libopencv-dev</depend>
   <depend>eigen</depend>
   <depend>geometry_msgs</depend>
   <depend>hdf5</depend>
@@ -21,6 +22,7 @@
   <depend>rclcpp_components</depend>
   <depend>sensor_msgs</depend>
   <depend>small_gicp_vendor</depend>
+  <depend>std_msgs</depend>
   <depend>std_srvs</depend>
   <depend>tf2_eigen</depend>
   <depend>tf2_ros</depend>

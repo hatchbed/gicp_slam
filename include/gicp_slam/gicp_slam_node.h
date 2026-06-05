@@ -47,9 +47,11 @@
 #include <hatchbed_common/pointcloud/point_cloud2_util.hpp>
 #include <nav_msgs/msg/odometry.hpp>
 #include <rclcpp/rclcpp.hpp>
+#include <sensor_msgs/msg/image.hpp>
 #include <sensor_msgs/msg/point_cloud2.hpp>
 #include <small_gicp/ann/gaussian_voxelmap.hpp>
 #include <small_gicp/points/point_cloud.hpp>
+#include <std_msgs/msg/bool.hpp>
 #include <std_srvs/srv/set_bool.hpp>
 #include <std_srvs/srv/trigger.hpp>
 #include <tf2_ros/buffer.h>
@@ -57,6 +59,7 @@
 #include <tf2_ros/transform_listener.h>
 #include <visualization_msgs/msg/marker_array.hpp>
 
+#include <gicp_slam/bev_image.h>
 #include <gicp_slam/slam_graph.h>
 #include <gicp_slam/types.h>
 
@@ -131,8 +134,9 @@ private:
     void lcThreadFunc();
 
     // Background initialization thread. Active when a loaded map is present and
-    // init_state_ != FOUND. Dequeues live nodes, generates and scores hypotheses
-    // via Scan Context + GICP, and dispatches results to the main thread.
+    // init_state_ != FOUND. Builds the aggregate BEV map image at startup, then
+    // dequeues live nodes, generates and scores hypotheses via BEV NCC + two-stage
+    // coarse+fine GICP, and dispatches results to the main thread.
     void initThreadFunc();
 
     // Recompute T_map_odom_ from the latest optimized node. Must be called
@@ -141,7 +145,7 @@ private:
 
     // Timer callback: broadcast the cached T_map_odom_ as the map->odom TF.
     // Acquires tf_mutex_ internally.
-    void broadcastMapOdomTf();
+    void broadcastMapOdomTf(bool future_stamp = true);
 
     void checkPubTimeout();
 
@@ -151,6 +155,14 @@ private:
     // Publish map cloud and per-node colored markers. Expensive; called from
     // the LC thread. Must be called with graph_mutex_ held.
     void publishHeavy(const rclcpp::Time& stamp);
+
+    // Publish the aggregate BEV map image (normalized to mono8) on bev_map_pub_.
+    // Called once from the init thread after aggregate_bev_ is built.
+    void publishBevMap(const rclcpp::Time& stamp);
+
+    // Publish the NCC heatmap and candidate pose markers from a debug match result.
+    // Called from the init thread after each matchBevTemplatesDebug call.
+    void publishBevDebug(const BevMatchDebug& debug, const rclcpp::Time& stamp);
 
     // -------------------------------------------------------------------------
     // TF helpers
@@ -176,6 +188,10 @@ private:
     rclcpp::Publisher<visualization_msgs::msg::MarkerArray>::SharedPtr map_markers_pub_;
     rclcpp::Publisher<nav_msgs::msg::Odometry>::SharedPtr lidar_odom_pub_;
     rclcpp::Publisher<sensor_msgs::msg::PointCloud2>::SharedPtr lidar_frame_pub_;
+    rclcpp::Publisher<sensor_msgs::msg::Image>::SharedPtr bev_map_pub_;
+    rclcpp::Publisher<sensor_msgs::msg::Image>::SharedPtr bev_ncc_pub_;
+    rclcpp::Publisher<visualization_msgs::msg::MarkerArray>::SharedPtr bev_candidates_pub_;
+    rclcpp::Publisher<std_msgs::msg::Bool>::SharedPtr slam_anchored_pub_;
 
     rclcpp::Service<std_srvs::srv::Trigger>::SharedPtr save_srv_;
     rclcpp::Service<std_srvs::srv::SetBool>::SharedPtr localization_only_srv_;
@@ -251,15 +267,12 @@ private:
     double tf_publish_rate_        = 10.0;
     double map_publish_voxel_size_ = 0.0;
 
-    // Scan Context descriptor shape
-    int    sc_n_rings_    = 20;
-    int    sc_n_sectors_  = 60;
-    double sc_max_radius_ = 30.0;  // [m]
+    // BEV initialization parameters
+    BevParams bev_params_;
 
     // Initialization against a loaded map
-    double init_sc_reject_threshold_   = 0.55;  // descriptor distance above which skip GICP
-    int    init_top_k_candidates_      = 20;    // ring-key pre-filter: top-K for full match
-    int    init_top_m_gicp_            = 5;     // top-M descriptor matches to attempt GICP
+    bool   bev_eval_enabled_           = true;  // run sub-step self-eval after building BEV map
+    int    init_top_m_gicp_            = 5;     // top-M NCC peaks to attempt coarse+fine GICP
     double init_merge_trans_threshold_ = 1.0;   // [m] max translation diff to merge hypotheses
     double init_merge_rot_threshold_   = 0.2;   // [rad] max rotation diff to merge hypotheses
     int    init_min_inlier_percent_    = 80.0;  // inlier percent for positive overlap vote
@@ -276,6 +289,9 @@ private:
 
     // Initialization state; NONE when no map was loaded at startup.
     InitState init_state_ = InitState::NONE;
+
+    // Aggregate BEV elevation image built from all loaded nodes at init-thread startup.
+    BevImage aggregate_bev_;
 
     std::optional<uint64_t> startup_provisional_id_;
 

@@ -36,13 +36,14 @@ namespace gicp_slam {
 
 // Deserialize a map from an HDF5 file. Voxel sizes stored in the file are logged
 // for informational comparison; reconstruction always uses the provided slam params.
-// sc_params controls how Scan Context descriptors are computed for each loaded node.
+// Both fine (slam_map_cell_size) and coarse (lc_coarse_cell_size) GaussianVoxelMaps
+// are built for each loaded node so the init thread can run two-stage GICP.
 // Returns nullptr on failure.
 SlamGraph::Ptr loadFromFile(
     const std::string& path,
-    const ScanContextParams& sc_params,
     double slam_map_voxel_size,
     double slam_map_cell_size,
+    double lc_coarse_cell_size,
     int slam_map_knn,
     int num_threads = 4);
 

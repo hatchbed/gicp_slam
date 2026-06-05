@@ -32,6 +32,8 @@
 #include <cmath>
 #include <limits>
 
+#include <opencv2/core.hpp>
+
 #include <boost/math/distributions/chi_squared.hpp>
 #include <Eigen/Eigenvalues>
 #include <gicp_slam/lidar_utils.h>
@@ -240,21 +242,35 @@ void GicpSlamNode::onInit() {
                    "Voxel filter resolution [m] applied to the merged map cloud before "
                    "publishing; 0 = disabled").min(0.0).max(10.0).declare();
 
-    params_->param(&sc_n_rings_, "sc_n_rings", 20,
-                   "Scan Context radial rings").min(4).max(128).declare();
-    params_->param(&sc_n_sectors_, "sc_n_sectors", 60,
-                   "Scan Context angular sectors").min(4).max(360).declare();
-    params_->param(&sc_max_radius_, "sc_max_radius", 30.0,
-                   "Scan Context outer radius [m]").min(1.0).max(200.0).declare();
-
-    params_->param(&init_sc_reject_threshold_, "init_sc_reject_threshold", 0.55,
-                   "Descriptor distance above which GICP is skipped for a candidate")
-                   .min(0.0).max(2.0).declare();
-    params_->param(&init_top_k_candidates_, "init_top_k_candidates", 20,
-                   "Ring-key pre-filter: top-K candidates for full descriptor match")
-                   .min(1).max(200).declare();
+    params_->param(&bev_params_.min_z, "bev_min_z", -1e9,
+                   "Points with z below this value (in base_link frame) are excluded from "
+                   "BEV rasterization [m]; set to e.g. 0.1 to strip ground-plane returns")
+                   .declare();
+    params_->param(&bev_params_.max_z, "bev_max_z", 2.0,
+                   "Points with z above this value (in base_link frame) are excluded from "
+                   "BEV rasterization [m]; prevents ceiling returns from dominating the "
+                   "height map")
+                   .declare();
+    params_->param(&bev_params_.resolution, "bev_resolution", 0.10,
+                   "BEV image resolution [m/pixel]").min(0.01).max(1.0).declare();
+    params_->param(&bev_params_.map_padding, "bev_map_padding", 5.0,
+                   "Padding added around loaded nodes in BEV map image [m]")
+                   .min(0.0).max(50.0).declare();
+    params_->param(&bev_params_.query_radius, "bev_query_radius", 12.0,
+                   "Half-extent of BEV query image [m]; image side = 2*r/res + 1")
+                   .min(1.0).max(100.0).declare();
+    params_->param(&bev_params_.rotation_step, "bev_rotation_step_deg", 5.0,
+                   "Angular step between NCC rotation candidates [deg]")
+                   .min(0.1).max(45.0).declare();
+    params_->param(&bev_params_.ncc_reject_threshold, "init_ncc_reject_threshold", 0.20,
+                   "NCC score below which a BEV candidate is discarded")
+                   .min(0.0).max(1.0).declare();
+    params_->param(&bev_eval_enabled_, "bev_eval_enabled", false,
+                   "Run sub-step BEV localization self-evaluation at startup when a map "
+                   "is loaded; logs accuracy metrics grouped by within-step yaw offset")
+                   .declare();
     params_->param(&init_top_m_gicp_, "init_top_m_gicp", 5,
-                   "Top-M descriptor matches per live node to attempt GICP on")
+                   "Top-M NCC peaks per live node to attempt coarse+fine GICP on")
                    .min(1).max(50).declare();
     params_->param(&init_merge_trans_threshold_, "init_merge_trans_threshold", 1.0,
                    "Max translation [m] to merge two hypotheses into one")
@@ -308,7 +324,7 @@ void GicpSlamNode::onInit() {
     const auto tf_period_ms =
         std::chrono::milliseconds(static_cast<int>(1000.0 / tf_publish_rate_));
     tf_timer_ = create_wall_timer(
-        tf_period_ms, std::bind(&GicpSlamNode::broadcastMapOdomTf, this));
+        tf_period_ms, [this]() { broadcastMapOdomTf(); });
 
     pub_timer_ = create_wall_timer(
         tf_period_ms, std::bind(&GicpSlamNode::checkPubTimeout, this));
@@ -317,9 +333,9 @@ void GicpSlamNode::onInit() {
     // its static nodes are available as loop closure targets immediately. The
     // robot's initial position within that map is resolved later via loop closure
     // against incoming scans;
-    auto loaded_graph = loadFromFile(map_path_, {},
+    auto loaded_graph = loadFromFile(map_path_,
                                      slam_map_voxel_size_, slam_map_cell_size_,
-                                     slam_map_knn_, num_threads_);
+                                     lc_coarse_cell_size_, slam_map_knn_, num_threads_);
     if (loaded_graph) {
         graph_ = loaded_graph;
         HB_INFO(this, "Loaded prior map from {} ({} nodes).", map_path_, graph_->nodeCount());
@@ -329,11 +345,6 @@ void GicpSlamNode::onInit() {
     if (localization_only_) {
         graph_->lockMap();
         graph_->setLocalizationOnly(true);
-
-        // 2. Run the decoupled systematic self-evaluation
-        graph_->evaluateScanContextPerformance(lc_search_radius_, sc_n_sectors_,
-                                               init_sc_reject_threshold_);
-
         HB_INFO(this, "Starting in localization-only mode ({} static nodes).",
                 graph_->nodeCount());
     }
@@ -361,6 +372,15 @@ void GicpSlamNode::onInit() {
         "lidar_odom", rclcpp::SensorDataQoS());
     lidar_frame_pub_ = create_publisher<sensor_msgs::msg::PointCloud2>(
         "lidar_frame", rclcpp::SensorDataQoS());
+    bev_map_pub_ = create_publisher<sensor_msgs::msg::Image>(
+        "bev_map_image", rclcpp::QoS(1).transient_local());
+    bev_ncc_pub_ = create_publisher<sensor_msgs::msg::Image>(
+        "bev_ncc_heatmap", rclcpp::SensorDataQoS());
+    bev_candidates_pub_ = create_publisher<visualization_msgs::msg::MarkerArray>(
+        "bev_candidates", rclcpp::SensorDataQoS());
+    slam_anchored_pub_ = create_publisher<std_msgs::msg::Bool>(
+        "slam_anchored", rclcpp::QoS(1).transient_local());
+    slam_anchored_pub_->publish(std_msgs::msg::Bool{}.set__data(false));
 
     save_srv_ = create_service<std_srvs::srv::Trigger>(
         "save_map",
@@ -1303,16 +1323,52 @@ void GicpSlamNode::lcThreadFunc() {
 
 void GicpSlamNode::initThreadFunc() {
     HB_INFO(this, "Started initialization thread to register with existing map.");
-    ScanContextParams sc_params;
-    sc_params.n_rings    = sc_n_rings_;
-    sc_params.n_sectors  = sc_n_sectors_;
-    sc_params.max_radius = sc_max_radius_;
 
-    small_gicp::RegistrationSetting gicp_setting;
-    gicp_setting.type = small_gicp::RegistrationSetting::VGICP;
-    gicp_setting.max_correspondence_distance = gicp_max_correspondence_;
-    gicp_setting.max_iterations = gicp_max_iterations_;
-    gicp_setting.num_threads = num_threads_;
+    // Build the aggregate BEV map image from all loaded nodes under graph lock.
+    {
+        std::lock_guard<std::mutex> lock(graph_mutex_);
+        std::vector<const MapNode*> loaded_nodes;
+        for (const auto& [id, node] : graph_->nodes()) {
+            if (node.is_loaded && node.leaf_map) {
+                loaded_nodes.push_back(&node);
+            }
+        }
+        aggregate_bev_ = buildAggregateBevImage(loaded_nodes, bev_params_, num_threads_);
+    }
+
+    if (aggregate_bev_.image.empty()) {
+        HB_WARN(this, "Init thread: no loaded nodes with point clouds; cannot build BEV map.");
+        return;
+    }
+    HB_INFO(this, "Init thread: BEV map image built: {}x{} pixels at {:.3f}m/pixel.",
+            aggregate_bev_.image.cols, aggregate_bev_.image.rows, aggregate_bev_.resolution);
+
+    publishBevMap(now());
+
+    // Self-evaluation: test sub-step yaw offsets to characterize localization accuracy.
+    if (bev_eval_enabled_) {
+        std::vector<const MapNode*> loaded_nodes;
+        {
+            std::lock_guard<std::mutex> lock(graph_mutex_);
+            for (const auto& [id, node] : graph_->nodes()) {
+                if (node.is_loaded && node.leaf_map) loaded_nodes.push_back(&node);
+            }
+        }
+        evaluateBevLocalization(loaded_nodes, aggregate_bev_, bev_params_, num_threads_);
+    }
+
+    // GICP settings mirror the loop closure thread.
+    small_gicp::RegistrationSetting coarse_setting;
+    coarse_setting.type = small_gicp::RegistrationSetting::VGICP;
+    coarse_setting.max_correspondence_distance = lc_coarse_corr_dist_;
+    coarse_setting.max_iterations              = lc_coarse_max_iter_;
+    coarse_setting.num_threads                 = num_threads_;
+
+    small_gicp::RegistrationSetting fine_setting;
+    fine_setting.type = small_gicp::RegistrationSetting::VGICP;
+    fine_setting.max_correspondence_distance = gicp_max_correspondence_;
+    fine_setting.max_iterations              = gicp_max_iterations_;
+    fine_setting.num_threads                 = num_threads_;
 
     while (true) {
         uint64_t live_id;
@@ -1329,126 +1385,125 @@ void GicpSlamNode::initThreadFunc() {
             init_queue_.pop();
         }
 
-        // 2. Compute Scan Context for the new live node
-        auto live_sc = buildDescriptor(*live_cloud, sc_params);
+        // 2. Build query BEV from the live node cloud and run multi-angle NCC.
+        cv::Mat query_bev = buildQueryBevImage(*live_cloud, bev_params_);
+        auto debug = matchBevTemplatesDebug(aggregate_bev_, query_bev, bev_params_);
+        const auto& matches = debug.matches;
+        HB_DEBUG(this, "Init thread: BEV NCC produced {} candidates for node {}.",
+                 matches.size(), live_id);
+        publishBevDebug(debug, now());
 
-        // 3. Collect and lock loaded node descriptors
-        std::vector<std::pair<uint64_t, ScanContextDescriptor>> loaded_descriptors;
+        // 3. Snapshot current live node pose and IDs under graph lock.
         std::vector<uint64_t> current_live_ids;
+        Eigen::Isometry3d T_live_node;
         {
             std::lock_guard<std::mutex> lock(graph_mutex_);
+            if (!graph_->hasNode(live_id)) continue;
+            T_live_node = lidar_utils::poseToIsometry(*graph_->getNode(live_id).pose);
             for (const auto& [id, node] : graph_->nodes()) {
-                if (node.is_loaded && node.sc_descriptor) {
-                    loaded_descriptors.emplace_back(id, *node.sc_descriptor);
-                } else if (!node.is_loaded) {
-                    current_live_ids.push_back(id);
-                }
+                if (!node.is_loaded) current_live_ids.push_back(id);
             }
         }
 
-        // 4. Pre-filter using Ring Keys (L1 distance)
-        HB_DEBUG(this, "Pre-filtering potential map anchors using ring key distance ... ");
-        std::vector<std::pair<float, uint64_t>> ring_key_scores;
-        for (const auto& [id, sc] : loaded_descriptors) {
-            float dist = ringKeyDistance(live_sc.ring_key, sc.ring_key);
-            ring_key_scores.emplace_back(dist, id);
-        }
-        std::sort(ring_key_scores.begin(), ring_key_scores.end());
-        size_t top_k = std::min<size_t>(init_top_k_candidates_, ring_key_scores.size());
-        HB_DEBUG(this, "ring_key_scores: {}", ring_key_scores);
-
-        // 5. Full descriptor comparison on top-K
-        HB_DEBUG(this, "Calculating full scan context filter descriptor distances ... ");
-        struct Candidate { uint64_t map_id; float score; int shift; };
-        std::vector<Candidate> sc_candidates;
-        for (size_t i = 0; i < top_k; ++i) {
-            uint64_t map_id = ring_key_scores[i].second;
-            auto it = std::find_if(loaded_descriptors.begin(), loaded_descriptors.end(),
-                                   [map_id](const auto& pair) { return pair.first == map_id; });
-
-            auto [dist, shift] = descriptorDistance(live_sc, it->second);
-            HB_DEBUG(this, "  {}: dist={:.2f} shift={} ({})", map_id, dist, shift, dist <= init_sc_reject_threshold_ ? "accept" : "reject");
-            if (dist <= init_sc_reject_threshold_) {
-                sc_candidates.push_back({map_id, dist, shift});
-            }
-        }
-
-        std::sort(sc_candidates.begin(), sc_candidates.end(),
-                  [](const Candidate& a, const Candidate& b) { return a.score < b.score; });
-        size_t top_m = std::min<size_t>(init_top_m_gicp_, sc_candidates.size());
-
-        // 6. Generate Hypotheses via GICP
-        HB_DEBUG(this, "Evaluating best scan context candidates unsing GICP ...");
+        // 4. Attempt coarse + fine GICP on the top-M BEV candidates.
+        size_t top_m = std::min<size_t>(static_cast<size_t>(init_top_m_gicp_), matches.size());
         for (size_t i = 0; i < top_m; ++i) {
-            uint64_t map_id = sc_candidates[i].map_id;
-            int shift = sc_candidates[i].shift;
+            const auto& match = matches[i];
+            HB_DEBUG(this, "  BEV candidate {}: score={:.3f} x={:.2f} y={:.2f} "
+                           "theta={:.1f}deg",
+                     i, match.score, match.x, match.y,
+                     match.theta * 180.0f / static_cast<float>(M_PI));
 
-            // Initial guess: just the yaw rotation derived from the column shift
-            double yaw_guess = static_cast<double>(shift) / sc_n_sectors_ * 2.0 * M_PI;
-            Eigen::Isometry3d init_T = Eigen::Isometry3d::Identity();
-            init_T.linear() = Eigen::AngleAxisd(yaw_guess, Eigen::Vector3d::UnitZ()).toRotationMatrix();
-
-            small_gicp::GaussianVoxelMap::Ptr map_gicp_map;
-            Eigen::Isometry3d T_map_node, T_live_node;
+            // Find the loaded map node nearest to the BEV-estimated position.
+            uint64_t map_id = 0;
+            double nearest_dist = std::numeric_limits<double>::max();
+            Eigen::Isometry3d T_map_node;
+            small_gicp::GaussianVoxelMap::Ptr coarse_map;
+            small_gicp::GaussianVoxelMap::Ptr fine_map;
             {
                 std::lock_guard<std::mutex> lock(graph_mutex_);
-                if (!graph_->hasNode(map_id) || !graph_->hasNode(live_id)) continue;
-
-                map_gicp_map = graph_->getNode(map_id).gicp_map;
-                T_map_node = lidar_utils::poseToIsometry(*graph_->getNode(map_id).pose);
-                T_live_node = lidar_utils::poseToIsometry(*graph_->getNode(live_id).pose);
+                for (const auto& [id, node] : graph_->nodes()) {
+                    if (!node.is_loaded) continue;
+                    Eigen::Isometry3d T = lidar_utils::poseToIsometry(*node.pose);
+                    double d = std::hypot(T.translation().x() - static_cast<double>(match.x),
+                                         T.translation().y() - static_cast<double>(match.y));
+                    if (d < nearest_dist) {
+                        nearest_dist = d;
+                        map_id = id;
+                        T_map_node = T;
+                        coarse_map = node.coarse_gicp_map;
+                        fine_map   = node.gicp_map;
+                    }
+                }
             }
-            if (!map_gicp_map) {
-                HB_DEBUG(this, "  skipping {} -> {} GICP eval: {} missing gaussian voxel map.",
-                         live_id, map_id, map_id);
+            if (!fine_map) {
+                HB_DEBUG(this, "  candidate {}: map node {} has no gicp_map, skipping.",
+                         i, map_id);
                 continue;
             }
 
-            auto gicp_result = lidar_utils::registerRaw(*map_gicp_map, *live_cloud, init_T,
-                                                        gicp_setting);
-            HB_DEBUG(this, "  checking {} -> {}\n"
-                           "    converged: {}\n"
-                           "    error: {:.2f}\n"
-                           "    inlier %: {:.2f}",
-                     live_id, map_id, gicp_result.converged, gicp_result.error,
-                     gicp_result.inlier_percent);
+            // Build initial transform from BEV estimate: position from NCC peak,
+            // z from nearest map node, yaw from NCC rotation angle.
+            double z_map = T_map_node.translation().z();
+            Eigen::Isometry3d T_map_live = Eigen::Isometry3d::Identity();
+            T_map_live.translation() = Eigen::Vector3d(
+                static_cast<double>(match.x), static_cast<double>(match.y), z_map);
+            T_map_live.linear() = Eigen::AngleAxisd(
+                static_cast<double>(match.theta),
+                Eigen::Vector3d::UnitZ()).toRotationMatrix();
+            Eigen::Isometry3d T_init = T_map_node.inverse() * T_map_live;
 
-            if (gicp_result.converged && gicp_result.inlier_percent >= init_min_inlier_percent_) {
-                Eigen::Isometry3d T_seed_verified = gicp_result.T_target_source;
-
-                // T_map_live_subgraph = T_map_m * T_seed_map_live * T_live_j_live_subgraph.inverse()
-                Eigen::Isometry3d T_map_live_sub = T_map_node * T_seed_verified * T_live_node.inverse();
-
-                // Merge into existing hypotheses
-                bool merged = false;
-                for (auto& hyp : hypotheses_) {
-                    double t_diff = (hyp.T_map_live_subgraph.translation() - T_map_live_sub.translation()).norm();
-                    double r_diff = Eigen::AngleAxisd(hyp.T_map_live_subgraph.linear().transpose() * T_map_live_sub.linear()).angle();
-
-                    if (t_diff < init_merge_trans_threshold_ && std::abs(r_diff) < init_merge_rot_threshold_) {
-                        // Equivalent hypothesis. Keep the one with the better inlier count/quality.
-                        // For simplicity, we just keep the first one found, but we could update it.
-                        merged = true;
-                        HB_DEBUG(this, "  merging {} -> {} hypothesis to existing {} -> {} hypothesis",
-                                 live_id, map_id, hyp.seed_live_id, hyp.seed_map_id);
-
-                        break;
-                    }
+            // Coarse GICP stage.
+            Eigen::Isometry3d fine_init_T = T_init;
+            if (coarse_map) {
+                auto coarse_result = lidar_utils::registerClouds(
+                    *coarse_map, *live_cloud, T_init, coarse_setting,
+                    lc_coarse_min_inlier_percent_);
+                if (!coarse_result) {
+                    HB_DEBUG(this, "  candidate {}: {} -> {} coarse GICP failed, skipping.",
+                             i, live_id, map_id);
+                    continue;
                 }
+                fine_init_T = coarse_result->T_target_source;
+            }
 
-                if (!merged) {
-                    HB_DEBUG(this, "  creating {} -> {} hypothesis", live_id, map_id);
-                    InitHypothesis hyp;
-                    hyp.T_map_live_subgraph = T_map_live_sub;
-                    hyp.seed_live_id = live_id;
-                    hyp.seed_map_id = map_id;
-                    hyp.T_seed_verified = T_seed_verified;
-                    hyp.seed_information = gicp_result.information;
-                    hypotheses_.push_back(hyp);
+            // Fine GICP stage.
+            auto fine_result = lidar_utils::registerClouds(
+                *fine_map, *live_cloud, fine_init_T, fine_setting,
+                static_cast<double>(init_min_inlier_percent_));
+            HB_DEBUG(this, "  candidate {}: {} -> {} fine GICP: {}",
+                     i, live_id, map_id, fine_result ? "PASS" : "FAIL");
+            if (!fine_result) continue;
+
+            Eigen::Isometry3d T_seed_verified = fine_result->T_target_source;
+            Eigen::Isometry3d T_map_live_sub  =
+                T_map_node * T_seed_verified * T_live_node.inverse();
+
+            // Merge or add hypothesis.
+            bool merged = false;
+            for (auto& hyp : hypotheses_) {
+                double t_diff = (hyp.T_map_live_subgraph.translation() -
+                                 T_map_live_sub.translation()).norm();
+                double r_diff = Eigen::AngleAxisd(
+                    hyp.T_map_live_subgraph.linear().transpose() *
+                    T_map_live_sub.linear()).angle();
+                if (t_diff < init_merge_trans_threshold_ &&
+                    std::abs(r_diff) < init_merge_rot_threshold_) {
+                    merged = true;
+                    HB_DEBUG(this, "  merging {} -> {} hypothesis to existing {} -> {}",
+                             live_id, map_id, hyp.seed_live_id, hyp.seed_map_id);
+                    break;
                 }
             }
-            else {
-                HB_DEBUG(this, "  rejecting {} -> {} hypothesis", live_id, map_id);
+            if (!merged) {
+                HB_DEBUG(this, "  creating {} -> {} hypothesis", live_id, map_id);
+                InitHypothesis hyp;
+                hyp.T_map_live_subgraph = T_map_live_sub;
+                hyp.seed_live_id        = live_id;
+                hyp.seed_map_id         = map_id;
+                hyp.T_seed_verified     = T_seed_verified;
+                hyp.seed_information    = fine_result->information;
+                hypotheses_.push_back(hyp);
             }
         }
 
@@ -1526,35 +1581,84 @@ void GicpSlamNode::initThreadFunc() {
             float score_second = hypotheses_.size() > 1 ? hypotheses_[1].aggregate_score : 0.0f;
             float gap = score_best - score_second;
 
-            std::lock_guard<std::mutex> lock(graph_mutex_);
+            // IDs of live nodes (excluding the seed) to re-queue for LC after
+            // the graph lock is released; populated only on FOUND transition.
+            std::vector<uint64_t> live_ids_to_requeue;
 
-            if (score_best >= init_accept_threshold_ && gap >= init_gap_threshold_) {
-                // FOUND Transition
-                init_state_ = InitState::FOUND;
+            {
+                std::lock_guard<std::mutex> lock(graph_mutex_);
 
-                // 1. Rigidly snap the live graph to the global map frame
-                graph_->transformLiveNodes(best_hyp.T_map_live_subgraph);
+                if (score_best >= init_accept_threshold_ && gap >= init_gap_threshold_) {
+                    // FOUND Transition
+                    init_state_ = InitState::FOUND;
 
-                // 2. Clear provisional logic entirely
-                graph_->clearProvisionalEdges();
-                {
-                    std::lock_guard<std::mutex> tf_lock(tf_mutex_);
-                    T_provisional_offset_ = Eigen::Isometry3d::Identity();
+                    // 1. Rigidly snap the live graph to the global map frame
+                    graph_->transformLiveNodes(best_hyp.T_map_live_subgraph);
+
+                    // 2. Clear provisional logic entirely
+                    graph_->clearProvisionalEdges();
+                    {
+                        std::lock_guard<std::mutex> tf_lock(tf_mutex_);
+                        T_provisional_offset_ = Eigen::Isometry3d::Identity();
+                    }
+
+                    // 3. Add the REAL structural edge
+                    Pose6d delta = lidar_utils::isometryToPose(best_hyp.T_seed_verified.inverse());
+                    graph_->addLoopClosureEdge(best_hyp.seed_live_id, best_hyp.seed_map_id,
+                                               delta, best_hyp.seed_information);
+
+                    if (!localization_only_) graph_->unlockLoadedNodes();
+
+                    // 4. Optimize then bracket the published data with two TF
+                    //    broadcasts: one at now() so RViz lookups for the current
+                    //    timestamp immediately see the anchored transform, and one
+                    //    at now() + 1.5*period so incoming sensor frames in the
+                    //    next tick window are also covered.
+                    graph_->optimize(ceres_max_iterations_);
+                    updateMapOdomTf();
+                    broadcastMapOdomTf(false);
+                    broadcastMapOdomTf();
+                    publishHeavy(now());
+
+                    // 5. Collect non-seed live nodes to re-queue for loop closure.
+                    // Now that the live graph is snapped into map frame, all live
+                    // nodes may be within lc_search_radius_ of one or more map nodes.
+                    // The seed node already has its LC edge; exclude it to avoid
+                    // re-running GICP on a pair the graph already constrains.
+                    for (const auto& [id, node] : graph_->nodes()) {
+                        if (!node.is_loaded && id != best_hyp.seed_live_id) {
+                            live_ids_to_requeue.push_back(id);
+                        }
+                    }
+
+                    HB_INFO(this, "Global localization FOUND! Anchored live graph to map "
+                            "node {}. Re-queuing {} pre-FOUND live nodes for LC.",
+                            best_hyp.seed_map_id, live_ids_to_requeue.size());
+                    slam_anchored_pub_->publish(std_msgs::msg::Bool{}.set__data(true));
+                    init_running_ = false;
                 }
+            }  // graph_mutex_ released
 
-                // 3. Add the REAL structural edge
-                Pose6d delta = lidar_utils::isometryToPose(best_hyp.T_seed_verified.inverse());
-                graph_->addLoopClosureEdge(best_hyp.seed_live_id, best_hyp.seed_map_id, delta, best_hyp.seed_information);
-
-                if (!localization_only_) graph_->unlockLoadedNodes();
-
-                // 4. Optimize - Ceres now does a tiny, harmless local relaxation!
-                graph_->optimize(ceres_max_iterations_);
-                updateMapOdomTf();
-                publish_heavy_pending_ = true;
-
-                HB_INFO(this, "Global localization FOUND! Anchored live graph to map node {}.", best_hyp.seed_map_id);
-                init_running_ = false;
+            // Re-queue pre-FOUND live nodes outside the graph lock so cloud
+            // extraction doesn't block the main thread.
+            if (init_state_ == InitState::FOUND) {
+                for (uint64_t live_id : live_ids_to_requeue) {
+                    VoxelMap::Ptr leaf_map;
+                    {
+                        std::lock_guard<std::mutex> g(graph_mutex_);
+                        if (!graph_->hasNode(live_id)) continue;
+                        leaf_map = graph_->getNode(live_id).leaf_map;
+                    }
+                    if (!leaf_map) continue;
+                    auto cloud = lidar_utils::extractSourceCloud(
+                        *leaf_map, slam_map_knn_, num_threads_);
+                    if (!cloud) continue;
+                    {
+                        std::lock_guard<std::mutex> g(lc_mutex_);
+                        lc_queue_.emplace(live_id, std::move(cloud));
+                    }
+                    lc_cv_.notify_one();
+                }
                 return;
             }
             else if (score_best >= init_partial_threshold_) {
@@ -1602,12 +1706,12 @@ void GicpSlamNode::updateMapOdomTf() {
     }
 }
 
-void GicpSlamNode::broadcastMapOdomTf() {
+void GicpSlamNode::broadcastMapOdomTf(bool future_stamp) {
     std::lock_guard<std::mutex> lock(tf_mutex_);
 
     const rclcpp::Duration period = rclcpp::Duration::from_seconds(1.0 / tf_publish_rate_);
     geometry_msgs::msg::TransformStamped ts = tf2::eigenToTransform(T_map_odom_);
-    ts.header.stamp    = now() + period * 1.5;
+    ts.header.stamp    = future_stamp ? now() + period * 1.5 : now();
     ts.header.frame_id = map_frame_;
     ts.child_frame_id  = odom_frame_;
     tf_broadcaster_->sendTransform(ts);
@@ -1638,8 +1742,25 @@ void GicpSlamNode::publishHeavy(const rclcpp::Time& stamp) {
     const auto& nodes = graph_->nodes();
 
     if (map_pub_->get_subscription_count() > 0) {
-        map_pub_->publish(visualization::buildMapCloud(nodes, map_frame_, stamp,
-                                                       map_publish_voxel_size_));
+        // Before the live graph is anchored to a loaded map, publish only live nodes so
+        // the costmap does not mark obstacles from a prebuilt map that is not yet aligned
+        // to the robot's position.
+        const bool live_only = (init_state_ == InitState::STARTUP ||
+                                init_state_ == InitState::SEARCHING ||
+                                init_state_ == InitState::PARTIAL);
+        if (live_only) {
+            std::unordered_map<uint64_t, MapNode> live_nodes;
+            for (const auto& [id, node] : nodes) {
+                if (!node.is_loaded) {
+                    live_nodes.emplace(id, node);
+                }
+            }
+            map_pub_->publish(visualization::buildMapCloud(
+                live_nodes, map_frame_, stamp, map_publish_voxel_size_));
+        } else {
+            map_pub_->publish(visualization::buildMapCloud(
+                nodes, map_frame_, stamp, map_publish_voxel_size_));
+        }
     }
 
     if (map_markers_pub_->get_subscription_count() > 0) {
@@ -1651,6 +1772,96 @@ void GicpSlamNode::publishHeavy(const rclcpp::Time& stamp) {
     publishGraphMarkers(stamp);
 
     last_pub_stamp_ = stamp.seconds();
+}
+
+void GicpSlamNode::publishBevMap(const rclcpp::Time& stamp) {
+    if (aggregate_bev_.image.empty() ||
+        bev_map_pub_->get_subscription_count() == 0) return;
+
+    // Normalize float elevation image to uint8 for display.  Empty cells (z=0)
+    // remain black; occupied cells are remapped to [1, 255] by max z in the image.
+    double min_val, max_val;
+    cv::minMaxLoc(aggregate_bev_.image, &min_val, &max_val);
+    cv::Mat display;
+    if (max_val > 0.0) {
+        aggregate_bev_.image.convertTo(display, CV_8UC1,
+                                       255.0 / max_val);
+    } else {
+        display = cv::Mat::zeros(aggregate_bev_.image.size(), CV_8UC1);
+    }
+
+    sensor_msgs::msg::Image msg;
+    msg.header.stamp    = stamp;
+    msg.header.frame_id = map_frame_;
+    msg.height          = static_cast<uint32_t>(display.rows);
+    msg.width           = static_cast<uint32_t>(display.cols);
+    msg.encoding        = "mono8";
+    msg.is_bigendian    = false;
+    msg.step            = static_cast<uint32_t>(display.cols);
+    msg.data.assign(display.datastart, display.dataend);
+    bev_map_pub_->publish(msg);
+}
+
+void GicpSlamNode::publishBevDebug(
+    const BevMatchDebug& debug, const rclcpp::Time& stamp)
+{
+    // NCC heatmap (32FC1, values in [-1, 1]).
+    if (bev_ncc_pub_->get_subscription_count() > 0 &&
+        !debug.best_ncc_heatmap.empty()) {
+        sensor_msgs::msg::Image hmap;
+        hmap.header.stamp    = stamp;
+        hmap.header.frame_id = map_frame_;
+        hmap.height          = static_cast<uint32_t>(debug.best_ncc_heatmap.rows);
+        hmap.width           = static_cast<uint32_t>(debug.best_ncc_heatmap.cols);
+        hmap.encoding        = "32FC1";
+        hmap.is_bigendian    = false;
+        hmap.step            = static_cast<uint32_t>(debug.best_ncc_heatmap.cols *
+                                                      sizeof(float));
+        const auto* begin = reinterpret_cast<const uint8_t*>(debug.best_ncc_heatmap.datastart);
+        const auto* end   = reinterpret_cast<const uint8_t*>(debug.best_ncc_heatmap.dataend);
+        hmap.data.assign(begin, end);
+        bev_ncc_pub_->publish(hmap);
+    }
+
+    // Candidate markers: spheres in map frame colored by NCC score (red=low, green=high).
+    if (bev_candidates_pub_->get_subscription_count() > 0 &&
+        !debug.matches.empty()) {
+        visualization_msgs::msg::MarkerArray ma;
+
+        // DELETEALL to clear previous candidates.
+        visualization_msgs::msg::Marker del;
+        del.header.stamp    = stamp;
+        del.header.frame_id = map_frame_;
+        del.action          = visualization_msgs::msg::Marker::DELETEALL;
+        ma.markers.push_back(del);
+
+        for (size_t i = 0; i < debug.matches.size(); ++i) {
+            const auto& m = debug.matches[i];
+            visualization_msgs::msg::Marker mk;
+            mk.header.stamp    = stamp;
+            mk.header.frame_id = map_frame_;
+            mk.ns              = "bev_candidates";
+            mk.id              = static_cast<int>(i);
+            mk.type            = visualization_msgs::msg::Marker::SPHERE;
+            mk.action          = visualization_msgs::msg::Marker::ADD;
+            mk.pose.position.x = static_cast<double>(m.x);
+            mk.pose.position.y = static_cast<double>(m.y);
+            mk.pose.position.z = 0.5;
+            // Orientation from yaw estimate.
+            const double h = static_cast<double>(m.theta) * 0.5;
+            mk.pose.orientation.z = std::sin(h);
+            mk.pose.orientation.w = std::cos(h);
+            mk.scale.x = mk.scale.y = mk.scale.z = 0.5;
+            // Color: lerp red->green by score clamped to [0, 1].
+            const float s = std::clamp(m.score, 0.0f, 1.0f);
+            mk.color.r = 1.0f - s;
+            mk.color.g = s;
+            mk.color.b = 0.0f;
+            mk.color.a = 0.8f;
+            ma.markers.push_back(mk);
+        }
+        bev_candidates_pub_->publish(ma);
+    }
 }
 
 // ---------------------------------------------------------------------------
