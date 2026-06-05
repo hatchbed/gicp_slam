@@ -1511,19 +1511,34 @@ void GicpSlamNode::initThreadFunc() {
                 if (t_diff < init_merge_trans_threshold_ &&
                     std::abs(r_diff) < init_merge_rot_threshold_) {
                     merged = true;
-                    HB_DEBUG(this, "  merging {} -> {} hypothesis to existing {} -> {}",
-                             live_id, map_id, hyp.seed_live_id, hyp.seed_map_id);
+                    if (fine_result->inlier_percent > hyp.seed_inlier_percent) {
+                        HB_DEBUG(this, "  merging {} -> {} hypothesis to existing {} -> {}"
+                                 " (replacing seed: {:.1f}% > {:.1f}%)",
+                                 live_id, map_id, hyp.seed_live_id, hyp.seed_map_id,
+                                 fine_result->inlier_percent, hyp.seed_inlier_percent);
+                        hyp.seed_live_id        = live_id;
+                        hyp.seed_map_id         = map_id;
+                        hyp.T_seed_verified     = T_seed_verified;
+                        hyp.seed_information    = fine_result->information;
+                        hyp.seed_inlier_percent = fine_result->inlier_percent;
+                    } else {
+                        HB_DEBUG(this, "  merging {} -> {} hypothesis to existing {} -> {}"
+                                 " (keeping seed: {:.1f}% >= {:.1f}%)",
+                                 live_id, map_id, hyp.seed_live_id, hyp.seed_map_id,
+                                 hyp.seed_inlier_percent, fine_result->inlier_percent);
+                    }
                     break;
                 }
             }
             if (!merged) {
                 HB_DEBUG(this, "  creating {} -> {} hypothesis", live_id, map_id);
                 InitHypothesis hyp;
-                hyp.T_map_live_subgraph = T_map_live_sub;
-                hyp.seed_live_id        = live_id;
-                hyp.seed_map_id         = map_id;
-                hyp.T_seed_verified     = T_seed_verified;
-                hyp.seed_information    = fine_result->information;
+                hyp.T_map_live_subgraph  = T_map_live_sub;
+                hyp.seed_live_id         = live_id;
+                hyp.seed_map_id          = map_id;
+                hyp.T_seed_verified      = T_seed_verified;
+                hyp.seed_information     = fine_result->information;
+                hyp.seed_inlier_percent  = fine_result->inlier_percent;
                 hypotheses_.push_back(hyp);
             }
         }

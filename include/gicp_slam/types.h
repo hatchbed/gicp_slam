@@ -153,8 +153,9 @@ struct InitHypothesis {
 
     // GICP-verified transform: pose of seed live node in seed map node's local frame.
     // Used to construct the LOOP_CLOSURE edge on FOUND transition.
-    Eigen::Isometry3d T_seed_verified = Eigen::Isometry3d::Identity();
-    Info6d seed_information = Info6d::Zero();
+    Eigen::Isometry3d T_seed_verified   = Eigen::Isometry3d::Identity();
+    Info6d            seed_information  = Info6d::Zero();
+    double            seed_inlier_percent = 0.0;
 
     float aggregate_score = 0.0f;  // multi-node support score; updated on each re-scoring pass
     int   supporters      = 0;     // live nodes with sufficient overlap under this hypothesis
