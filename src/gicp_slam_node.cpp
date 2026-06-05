@@ -279,8 +279,9 @@ void GicpSlamNode::onInit() {
                    "Max rotation [rad] to merge two hypotheses into one")
                    .min(0.01).max(M_PI).declare();
     params_->param(&init_min_inlier_percent_, "init_min_inlier_percent", 80.0,
-                   "Min inlier count for a live-node overlap to count as a support vote")
-                   .min(0).max(100).declare();
+                   "Min inlier percent [0, 100] for a live-node overlap check to count as a "
+                   "support vote during initialization")
+                   .min(0.0).max(100.0).declare();
     params_->param(&init_contradiction_penalty_, "init_contradiction_penalty", 2.0,
                    "Weight of contradicting live nodes in the hypothesis scoring formula")
                    .min(0.0).max(10.0).dynamic().declare();
@@ -748,8 +749,7 @@ bool GicpSlamNode::processLidarOdometry(
     }
 
     // --- Quality gate 2: minimum inliers ---
-    if (passed &&
-        gicp.inlier_percent < static_cast<size_t>(odom_min_inlier_percent_)) {
+    if (passed && gicp.inlier_percent < odom_min_inlier_percent_) {
         passed = false;
         HB_DEBUG(this, "[odom] insufficient GICP inlier percent: {:2} < {:2}",
                  gicp.inlier_percent, odom_min_inlier_percent_);
@@ -1566,8 +1566,9 @@ void GicpSlamNode::initThreadFunc() {
                     size_t overlap_inliers = lidar_utils::countOverlapInliers(
                         *cloud_k, T_m_k, *nearest_gicp_map, gicp_max_correspondence_);
                     double overlap_inlier_percent =
-                        static_cast<double>(overlap_inliers /  cloud_k->size());
-                    if (overlap_inliers >= static_cast<size_t>(init_min_inlier_percent_)) {
+                        100.0 * static_cast<double>(overlap_inliers) /
+                        static_cast<double>(cloud_k->size());
+                    if (overlap_inlier_percent >= init_min_inlier_percent_) {
                         hyp.supporters++;
                     } else {
                         hyp.contradictors++;

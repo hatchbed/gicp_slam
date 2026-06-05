@@ -260,7 +260,7 @@ private:
     double lc_coarse_cell_size_           = 1.0;   // [m] GaussianVoxelMap cell size
     double lc_coarse_corr_dist_           = 3.0;   // [m] max correspondence distance
     int    lc_coarse_max_iter_            = 15;    // max GICP iterations
-    double lc_coarse_min_inlier_percent_  = 20;
+    double lc_coarse_min_inlier_percent_  = 80.0;
 
     int    ceres_max_iterations_   = 100;
     int    max_temp_nodes_         = 20;
@@ -275,7 +275,7 @@ private:
     int    init_top_m_gicp_            = 5;     // top-M NCC peaks to attempt coarse+fine GICP
     double init_merge_trans_threshold_ = 1.0;   // [m] max translation diff to merge hypotheses
     double init_merge_rot_threshold_   = 0.2;   // [rad] max rotation diff to merge hypotheses
-    int    init_min_inlier_percent_    = 80.0;  // inlier percent for positive overlap vote
+    double init_min_inlier_percent_    = 80.0;  // min inlier percent [0,100] for positive overlap vote
     double init_contradiction_penalty_ = 2.0;   // weight applied to contradicting live nodes
     double init_partial_threshold_     = 0.3;   // aggregate score to enter PARTIAL state
     double init_accept_threshold_      = 0.6;   // aggregate score to attempt FOUND transition
