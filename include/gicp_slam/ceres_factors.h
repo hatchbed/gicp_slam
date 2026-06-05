@@ -33,11 +33,26 @@
 
 #include <ceres/ceres.h>
 #include <ceres/rotation.h>
+#include <Eigen/Cholesky>
 #include <Eigen/Core>
 
 #include <gicp_slam/types.h>
 
 namespace gicp_slam {
+
+// Returns the lower-triangular Cholesky factor L of m (m = L * L^T).
+// If m is not positive definite, adds a small regularization to the diagonal
+// before retrying so the returned matrix is always numerically valid.
+template <int N>
+inline Eigen::Matrix<double, N, N> safeCholesky(Eigen::Matrix<double, N, N> m) {
+    auto llt = m.llt();
+    if (llt.info() == Eigen::Success) {
+        return llt.matrixL();
+    }
+    const double eps = m.diagonal().cwiseAbs().maxCoeff() * 1e-6 + 1e-10;
+    m.diagonal().array() += eps;
+    return m.llt().matrixL();
+}
 
 // Normalize an angle to the range [-pi, pi].
 // Branchless so it is compatible with Ceres Jet types used in AutoDiff.
@@ -109,7 +124,7 @@ struct PoseGraphFactor2d {
         const std::array<double, 3> delta3 = {delta[kPoseIdxX], delta[kPoseIdxY],
                                                delta[kPoseIdxRZ]};
         return new ceres::AutoDiffCostFunction<PoseGraphFactor2d, 3, 6, 6>(
-            new PoseGraphFactor2d(delta3, info3.llt().matrixL()));
+            new PoseGraphFactor2d(delta3, safeCholesky<3>(info3)));
     }
 
     std::array<double, 3> delta_;
@@ -189,7 +204,7 @@ struct PoseGraphFactor3d {
 
     static ceres::CostFunction* create(const Pose6d& delta, const Info6d& information) {
         return new ceres::AutoDiffCostFunction<PoseGraphFactor3d, 6, 6, 6>(
-            new PoseGraphFactor3d(delta, information.llt().matrixL()));
+            new PoseGraphFactor3d(delta, safeCholesky<6>(information)));
     }
 
     Pose6d delta_;
