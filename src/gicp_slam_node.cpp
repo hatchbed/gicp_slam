@@ -1684,12 +1684,10 @@ void GicpSlamNode::initThreadFunc() {
                 Pose6d delta = lidar_utils::isometryToPose(best_hyp.T_seed_verified.inverse());
                 graph_->addProvisionalEdge(best_hyp.seed_live_id, best_hyp.seed_map_id, delta, best_hyp.seed_information);
 
-                // Speculative TF Update
-                {
-                    std::lock_guard<std::mutex> tf_lock(tf_mutex_);
-                    T_provisional_offset_ = best_hyp.T_map_live_subgraph;
-                }
-                updateMapOdomTf();
+                // Speculative TF Update: set T_provisional_offset_ and recompute
+                // T_map_odom_ atomically so broadcastMapOdomTf() never sees a
+                // T_map_odom_ computed from the stale offset.
+                updateMapOdomTf(&best_hyp.T_map_live_subgraph);
 
                 HB_INFO_THROTTLE(this, get_clock(), 5000, "Initialization PARTIAL: best score {:.2f} (gap {:.2f})", score_best, gap);
             }
@@ -1701,7 +1699,7 @@ void GicpSlamNode::initThreadFunc() {
 // Publishing
 // ---------------------------------------------------------------------------
 
-void GicpSlamNode::updateMapOdomTf() {
+void GicpSlamNode::updateMapOdomTf(std::optional<Eigen::Isometry3d> new_provisional_offset) {
     if (!has_any_node_ || !graph_->hasNode(latest_node_id_)) {
         return;
     }
@@ -1711,6 +1709,9 @@ void GicpSlamNode::updateMapOdomTf() {
         lidar_utils::poseToIsometry(*graph_->getNode(latest_node_id_).pose);
 
     std::lock_guard<std::mutex> lock(tf_mutex_);
+    if (new_provisional_offset) {
+        T_provisional_offset_ = *new_provisional_offset;
+    }
     if (init_state_ == InitState::PARTIAL) {
         // T_node_opt is relative to live graph origin. Apply speculative global offset.
         T_map_odom_ = T_provisional_offset_ * T_map_node_opt * latest_node_anchor_odom_pose_.inverse();

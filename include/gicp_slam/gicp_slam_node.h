@@ -142,7 +142,11 @@ private:
 
     // Recompute T_map_odom_ from the latest optimized node. Must be called
     // with graph_mutex_ already held.
-    void updateMapOdomTf();
+    // If new_provisional_offset is provided, T_provisional_offset_ is updated
+    // atomically with T_map_odom_ under tf_mutex_, eliminating the window where
+    // broadcastMapOdomTf() could publish T_map_odom_ computed from the stale offset.
+    void updateMapOdomTf(
+        std::optional<Eigen::Isometry3d> new_provisional_offset = std::nullopt);
 
     // Timer callback: broadcast the cached T_map_odom_ as the map->odom TF.
     // Acquires tf_mutex_ internally.
@@ -384,7 +388,11 @@ private:
     uint64_t latest_node_id_ = 0;
     bool     has_any_node_   = false;
 
-    // Twist input state
+    // Twist input state.
+    // NOTE: onTwist and onPointCloud share T_anchor_dr_, sigma_dr_, T_odom_anchor_,
+    // T_anchor_dr_at_last_merge_, and these fields without a mutex. This is safe only
+    // when callbacks run serially (single-threaded executor). Do not switch to a
+    // multi-threaded executor without adding appropriate locking.
     geometry_msgs::msg::Twist last_twist_;
     rclcpp::Time              last_twist_stamp_;
     bool                      twist_initialized_ = false;
