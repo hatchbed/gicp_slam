@@ -238,7 +238,7 @@ bool saveToFile(const std::string& path, const SlamGraph& graph) {
 
     // BFS from loaded nodes via real edges; excludes provisional edges,
     // temp nodes, and live nodes not yet connected through real edges.
-    const std::unordered_set<uint64_t> save_set = graph.connectedNonProvisional();
+    const std::unordered_set<uint64_t> save_set = graph.saveableNodes();
     std::vector<uint64_t> save_ids(save_set.begin(), save_set.end());
     std::sort(save_ids.begin(), save_ids.end());
 

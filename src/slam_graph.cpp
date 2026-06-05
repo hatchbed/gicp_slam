@@ -443,7 +443,7 @@ void SlamGraph::optimize(int max_iterations) {
 // Save connectivity
 // ---------------------------------------------------------------------------
 
-std::unordered_set<uint64_t> SlamGraph::connectedNonProvisional() const {
+std::unordered_set<uint64_t> SlamGraph::saveableNodes() const {
     const std::unordered_set<uint64_t> temp_set(
         temp_node_ids_.begin(), temp_node_ids_.end());
 
@@ -465,8 +465,10 @@ std::unordered_set<uint64_t> SlamGraph::connectedNonProvisional() const {
         }
     }
 
-    // Fresh map with no prior loaded nodes: seed from all non-temp nodes so
-    // the entire live graph is reachable instead of returning an empty set.
+    // No loaded nodes means this is a fresh map with no prior save.
+    // There is no connectivity anchor to BFS from, so include all non-temp
+    // nodes directly. In practice these are always connected via odometry
+    // and LC edges, but correctness does not depend on that.
     if (visited.empty()) {
         for (const auto& [id, node] : nodes_) {
             if (!temp_set.count(id)) {

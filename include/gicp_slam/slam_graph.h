@@ -133,10 +133,15 @@ public:
     //   block eviction.
     void trimTempNodes(int max_temp_nodes, bool strict = false);
 
-    // BFS from all loaded nodes via ODOMETRY and LOOP_CLOSURE edges only,
-    // excluding temp nodes. Returns the set of node IDs reachable — the
-    // candidate set for map serialization.
-    std::unordered_set<uint64_t> connectedNonProvisional() const;
+    // Returns the candidate set of node IDs for map serialization.
+    // When loaded nodes exist: BFS from all loaded non-temp nodes via ODOMETRY
+    // and LOOP_CLOSURE edges, returning the reachable subgraph. This excludes
+    // temp nodes, provisional edges, and live nodes not yet connected to the
+    // loaded subgraph through real edges.
+    // When no loaded nodes exist (fresh map): all non-temp nodes are returned
+    // unconditionally. There is no connectivity anchor to BFS from, so saving
+    // everything is the correct behavior.
+    std::unordered_set<uint64_t> saveableNodes() const;
 
     // -------------------------------------------------------------------------
     // Optimization
