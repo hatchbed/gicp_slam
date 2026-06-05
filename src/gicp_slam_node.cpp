@@ -545,6 +545,7 @@ void GicpSlamNode::onPointCloud(
     const sensor_msgs::msg::PointCloud2::ConstSharedPtr& msg)
 {
     if (!twist_initialized_) {
+        HB_WARN_THROTTLE(this, get_clock(), 5000, "Waiting for twist — dropping point cloud.");
         return;
     }
 
