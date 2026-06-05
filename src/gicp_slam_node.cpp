@@ -1696,7 +1696,7 @@ void GicpSlamNode::initThreadFunc() {
                 // Speculative TF Update: set T_provisional_offset_ and recompute
                 // T_map_odom_ atomically so broadcastMapOdomTf() never sees a
                 // T_map_odom_ computed from the stale offset.
-                updateMapOdomTf(&best_hyp.T_map_live_subgraph);
+                updateMapOdomTf(best_hyp.T_map_live_subgraph);
 
                 HB_INFO_THROTTLE(this, get_clock(), 5000, "Initialization PARTIAL: best score {:.2f} (gap {:.2f})", score_best, gap);
             }
