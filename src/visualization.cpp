@@ -30,7 +30,10 @@
 
 #include <algorithm>
 #include <array>
+#include <cmath>
 #include <vector>
+
+#include <opencv2/core.hpp>
 
 #include <gicp_slam/lidar_utils.h>
 #include <hatchbed_common/logging.h>
@@ -306,6 +309,92 @@ sensor_msgs::msg::PointCloud2 buildMapCloud(
     }
 
     return small_gicp::to_ros_msg(*merged, frame_id, stamp);
+}
+
+// ---------------------------------------------------------------------------
+// BEV visualization
+// ---------------------------------------------------------------------------
+
+sensor_msgs::msg::Image buildBevMapImage(
+    const BevImage& bev,
+    const std::string& frame_id,
+    const rclcpp::Time& stamp)
+{
+    double min_val, max_val;
+    cv::minMaxLoc(bev.image, &min_val, &max_val);
+    cv::Mat display;
+    if (max_val > 0.0) {
+        bev.image.convertTo(display, CV_8UC1, 255.0 / max_val);
+    } else {
+        display = cv::Mat::zeros(bev.image.size(), CV_8UC1);
+    }
+
+    sensor_msgs::msg::Image msg;
+    msg.header.stamp    = stamp;
+    msg.header.frame_id = frame_id;
+    msg.height          = static_cast<uint32_t>(display.rows);
+    msg.width           = static_cast<uint32_t>(display.cols);
+    msg.encoding        = "mono8";
+    msg.is_bigendian    = false;
+    msg.step            = static_cast<uint32_t>(display.cols);
+    msg.data.assign(display.datastart, display.dataend);
+    return msg;
+}
+
+sensor_msgs::msg::Image buildBevNccHeatmapImage(
+    const cv::Mat& heatmap,
+    const std::string& frame_id,
+    const rclcpp::Time& stamp)
+{
+    sensor_msgs::msg::Image msg;
+    msg.header.stamp    = stamp;
+    msg.header.frame_id = frame_id;
+    msg.height          = static_cast<uint32_t>(heatmap.rows);
+    msg.width           = static_cast<uint32_t>(heatmap.cols);
+    msg.encoding        = "32FC1";
+    msg.is_bigendian    = false;
+    msg.step            = static_cast<uint32_t>(heatmap.cols * sizeof(float));
+    const auto* begin = reinterpret_cast<const uint8_t*>(heatmap.datastart);
+    const auto* end   = reinterpret_cast<const uint8_t*>(heatmap.dataend);
+    msg.data.assign(begin, end);
+    return msg;
+}
+
+visualization_msgs::msg::MarkerArray buildBevCandidateMarkers(
+    const std::vector<BevMatchResult>& matches,
+    const std::string& frame_id,
+    const rclcpp::Time& stamp)
+{
+    using Marker = visualization_msgs::msg::Marker;
+    visualization_msgs::msg::MarkerArray ma;
+
+    Marker del;
+    del.header.stamp    = stamp;
+    del.header.frame_id = frame_id;
+    del.action          = Marker::DELETEALL;
+    ma.markers.push_back(del);
+
+    for (size_t i = 0; i < matches.size(); ++i) {
+        const auto& m = matches[i];
+        Marker mk = makeMarker("bev_candidates", static_cast<int>(i),
+                               Marker::SPHERE, frame_id, stamp);
+        mk.pose.position.x = static_cast<double>(m.x);
+        mk.pose.position.y = static_cast<double>(m.y);
+        mk.pose.position.z = 0.5;
+        // Half-angle encoding for yaw-only quaternion.
+        const double h = static_cast<double>(m.theta) * 0.5;
+        mk.pose.orientation.z = std::sin(h);
+        mk.pose.orientation.w = std::cos(h);
+        mk.scale.x = mk.scale.y = mk.scale.z = 0.5;
+        // Lerp red -> green by NCC score.
+        const float s = std::clamp(m.score, 0.0f, 1.0f);
+        mk.color.r = 1.0f - s;
+        mk.color.g = s;
+        mk.color.b = 0.0f;
+        mk.color.a = 0.8f;
+        ma.markers.push_back(mk);
+    }
+    return ma;
 }
 
 }  // namespace visualization

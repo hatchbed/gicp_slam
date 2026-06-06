@@ -33,9 +33,11 @@
 #include <vector>
 
 #include <rclcpp/rclcpp.hpp>
+#include <sensor_msgs/msg/image.hpp>
 #include <sensor_msgs/msg/point_cloud2.hpp>
 #include <visualization_msgs/msg/marker_array.hpp>
 
+#include <gicp_slam/bev_image.h>
 #include <gicp_slam/types.h>
 
 namespace gicp_slam {
@@ -84,6 +86,28 @@ sensor_msgs::msg::PointCloud2 buildMapCloud(
 void buildNodeColoredMapMarkers(
     visualization_msgs::msg::MarkerArray& markers,
     const std::unordered_map<uint64_t, MapNode>& nodes,
+    const std::string& frame_id,
+    const rclcpp::Time& stamp);
+
+// Build a mono8 sensor_msgs::Image from a BEV elevation image (CV_32FC1).
+// Empty cells (z=0) stay black; occupied cells are normalized to [1, 255] by
+// the maximum z value in the image.
+sensor_msgs::msg::Image buildBevMapImage(
+    const BevImage& bev,
+    const std::string& frame_id,
+    const rclcpp::Time& stamp);
+
+// Build a 32FC1 sensor_msgs::Image from an NCC heatmap (CV_32FC1).
+sensor_msgs::msg::Image buildBevNccHeatmapImage(
+    const cv::Mat& heatmap,
+    const std::string& frame_id,
+    const rclcpp::Time& stamp);
+
+// Build a MarkerArray of spheres from BEV NCC match candidates.
+// Spheres are colored red-to-green by NCC score and oriented by estimated yaw.
+// Prepends a DELETEALL marker to clear stale candidates from RViz.
+visualization_msgs::msg::MarkerArray buildBevCandidateMarkers(
+    const std::vector<BevMatchResult>& matches,
     const std::string& frame_id,
     const rclcpp::Time& stamp);
 

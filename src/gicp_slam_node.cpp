@@ -1781,92 +1781,20 @@ void GicpSlamNode::publishHeavy(const rclcpp::Time& stamp) {
 }
 
 void GicpSlamNode::publishBevMap(const rclcpp::Time& stamp) {
-    if (aggregate_bev_.image.empty() ||
-        bev_map_pub_->get_subscription_count() == 0) return;
-
-    // Normalize float elevation image to uint8 for display.  Empty cells (z=0)
-    // remain black; occupied cells are remapped to [1, 255] by max z in the image.
-    double min_val, max_val;
-    cv::minMaxLoc(aggregate_bev_.image, &min_val, &max_val);
-    cv::Mat display;
-    if (max_val > 0.0) {
-        aggregate_bev_.image.convertTo(display, CV_8UC1,
-                                       255.0 / max_val);
-    } else {
-        display = cv::Mat::zeros(aggregate_bev_.image.size(), CV_8UC1);
-    }
-
-    sensor_msgs::msg::Image msg;
-    msg.header.stamp    = stamp;
-    msg.header.frame_id = map_frame_;
-    msg.height          = static_cast<uint32_t>(display.rows);
-    msg.width           = static_cast<uint32_t>(display.cols);
-    msg.encoding        = "mono8";
-    msg.is_bigendian    = false;
-    msg.step            = static_cast<uint32_t>(display.cols);
-    msg.data.assign(display.datastart, display.dataend);
-    bev_map_pub_->publish(msg);
+    if (aggregate_bev_.image.empty() || bev_map_pub_->get_subscription_count() == 0) return;
+    bev_map_pub_->publish(visualization::buildBevMapImage(aggregate_bev_, map_frame_, stamp));
 }
 
 void GicpSlamNode::publishBevDebug(
     const BevMatchDebug& debug, const rclcpp::Time& stamp)
 {
-    // NCC heatmap (32FC1, values in [-1, 1]).
-    if (bev_ncc_pub_->get_subscription_count() > 0 &&
-        !debug.best_ncc_heatmap.empty()) {
-        sensor_msgs::msg::Image hmap;
-        hmap.header.stamp    = stamp;
-        hmap.header.frame_id = map_frame_;
-        hmap.height          = static_cast<uint32_t>(debug.best_ncc_heatmap.rows);
-        hmap.width           = static_cast<uint32_t>(debug.best_ncc_heatmap.cols);
-        hmap.encoding        = "32FC1";
-        hmap.is_bigendian    = false;
-        hmap.step            = static_cast<uint32_t>(debug.best_ncc_heatmap.cols *
-                                                      sizeof(float));
-        const auto* begin = reinterpret_cast<const uint8_t*>(debug.best_ncc_heatmap.datastart);
-        const auto* end   = reinterpret_cast<const uint8_t*>(debug.best_ncc_heatmap.dataend);
-        hmap.data.assign(begin, end);
-        bev_ncc_pub_->publish(hmap);
+    if (bev_ncc_pub_->get_subscription_count() > 0 && !debug.best_ncc_heatmap.empty()) {
+        bev_ncc_pub_->publish(
+            visualization::buildBevNccHeatmapImage(debug.best_ncc_heatmap, map_frame_, stamp));
     }
-
-    // Candidate markers: spheres in map frame colored by NCC score (red=low, green=high).
-    if (bev_candidates_pub_->get_subscription_count() > 0 &&
-        !debug.matches.empty()) {
-        visualization_msgs::msg::MarkerArray ma;
-
-        // DELETEALL to clear previous candidates.
-        visualization_msgs::msg::Marker del;
-        del.header.stamp    = stamp;
-        del.header.frame_id = map_frame_;
-        del.action          = visualization_msgs::msg::Marker::DELETEALL;
-        ma.markers.push_back(del);
-
-        for (size_t i = 0; i < debug.matches.size(); ++i) {
-            const auto& m = debug.matches[i];
-            visualization_msgs::msg::Marker mk;
-            mk.header.stamp    = stamp;
-            mk.header.frame_id = map_frame_;
-            mk.ns              = "bev_candidates";
-            mk.id              = static_cast<int>(i);
-            mk.type            = visualization_msgs::msg::Marker::SPHERE;
-            mk.action          = visualization_msgs::msg::Marker::ADD;
-            mk.pose.position.x = static_cast<double>(m.x);
-            mk.pose.position.y = static_cast<double>(m.y);
-            mk.pose.position.z = 0.5;
-            // Orientation from yaw estimate.
-            const double h = static_cast<double>(m.theta) * 0.5;
-            mk.pose.orientation.z = std::sin(h);
-            mk.pose.orientation.w = std::cos(h);
-            mk.scale.x = mk.scale.y = mk.scale.z = 0.5;
-            // Color: lerp red->green by score clamped to [0, 1].
-            const float s = std::clamp(m.score, 0.0f, 1.0f);
-            mk.color.r = 1.0f - s;
-            mk.color.g = s;
-            mk.color.b = 0.0f;
-            mk.color.a = 0.8f;
-            ma.markers.push_back(mk);
-        }
-        bev_candidates_pub_->publish(ma);
+    if (bev_candidates_pub_->get_subscription_count() > 0 && !debug.matches.empty()) {
+        bev_candidates_pub_->publish(
+            visualization::buildBevCandidateMarkers(debug.matches, map_frame_, stamp));
     }
 }
 
