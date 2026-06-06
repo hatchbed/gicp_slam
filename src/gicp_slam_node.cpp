@@ -161,46 +161,22 @@ void GicpSlamNode::onInit() {
     params_->param(&cov_scale_position_, "cov_scale_position", 100.0,
                    "Heuristic positional covariance scale to account for correlations")
                    .min(1.0).max(10000.0).callback([this](double value) {
-                        cov_scale_ <<
-                            std::sqrt(value),  // x
-                            std::sqrt(value),  // y
-                            std::sqrt(value),  // z
-                            std::sqrt(cov_scale_rotation_),  // roll
-                            std::sqrt(cov_scale_rotation_),  // pitch
-                            std::sqrt(cov_scale_rotation_);  // yaw
+                        rebuildCovScale(value, cov_scale_rotation_);
                     }).declare();
     params_->param(&cov_scale_rotation_, "cov_scale_rotation", 10.0,
                    "Heuristic rotational covariance scale to account for correlations")
                    .min(1.0).max(10000.0).callback([this](double value) {
-                        cov_scale_ <<
-                            std::sqrt(cov_scale_position_),  // x
-                            std::sqrt(cov_scale_position_),  // y
-                            std::sqrt(cov_scale_position_),  // z
-                            std::sqrt(value),  // roll
-                            std::sqrt(value),  // pitch
-                            std::sqrt(value);  // yaw
+                        rebuildCovScale(cov_scale_position_, value);
                     }).declare();
     params_->param(&cov_noise_floor_m_, "cov_noise_floor_m", 0.01,
                    "Minimum positional uncertainty in meters added to GICP-based edge covariance")
                    .min(0.0).max(1.0).callback([this](double value) {
-                        cov_noise_floor_ <<
-                            std::pow(value, 2),  // x
-                            std::pow(value, 2),  // y
-                            std::pow(value, 2),  // z
-                            std::pow(cov_noise_floor_deg_ * M_PI / 180.0, 2),  // roll
-                            std::pow(cov_noise_floor_deg_ * M_PI / 180.0, 2),  // pitch
-                            std::pow(cov_noise_floor_deg_ * M_PI / 180.0, 2);  // yaw
+                        rebuildCovNoiseFloor(value, cov_noise_floor_deg_);
                     }).declare();
     params_->param(&cov_noise_floor_deg_, "cov_noise_floor_deg", 0.05,
                    "Minimum angular uncertainty in degrees added to GICP-based edge covariance")
                    .min(0.0).max(10.0).callback([this](double value){
-                        cov_noise_floor_ <<
-                            std::pow(cov_noise_floor_m_, 2),  // x
-                            std::pow(cov_noise_floor_m_, 2),  // y
-                            std::pow(cov_noise_floor_m_, 2),  // z
-                            std::pow(value * M_PI / 180.0, 2),  // roll
-                            std::pow(value * M_PI / 180.0, 2),  // pitch
-                            std::pow(value * M_PI / 180.0, 2);  // yaw
+                        rebuildCovNoiseFloor(cov_noise_floor_m_, value);
                     }).declare();
     params_->param(&lc_search_radius_, "lc_search_radius", 10.0,
                    "XY radius for loop closure candidate search [m]")
@@ -300,21 +276,8 @@ void GicpSlamNode::onInit() {
     boost::math::chi_squared chi_dist(dof);
     mahal_threshold_ = boost::math::quantile(chi_dist, odom_mahal_confidence_);
 
-    cov_scale_ <<
-        std::sqrt(cov_scale_position_),  // x
-        std::sqrt(cov_scale_position_),  // y
-        std::sqrt(cov_scale_position_),  // z
-        std::sqrt(cov_scale_rotation_),  // roll
-        std::sqrt(cov_scale_rotation_),  // pitch
-        std::sqrt(cov_scale_rotation_);  // yaw
-
-    cov_noise_floor_ <<
-        std::pow(cov_noise_floor_m_, 2),  // x
-        std::pow(cov_noise_floor_m_, 2),  // y
-        std::pow(cov_noise_floor_m_, 2),  // z
-        std::pow(cov_noise_floor_deg_ * M_PI / 180.0, 2),  // roll
-        std::pow(cov_noise_floor_deg_ * M_PI / 180.0, 2),  // pitch
-        std::pow(cov_noise_floor_deg_ * M_PI / 180.0, 2);  // yaw
+    rebuildCovScale(cov_scale_position_, cov_scale_rotation_);
+    rebuildCovNoiseFloor(cov_noise_floor_m_, cov_noise_floor_deg_);
 
     graph_ = std::make_shared<SlamGraph>(slam_map_voxel_size_, slam_map_cell_size_, mode_3d_);
     HB_INFO(this, "GICP SLAM initialized in {} mode.", mode_3d_ ? "3D" : "2D");
@@ -414,6 +377,31 @@ GicpSlamNode::~GicpSlamNode() {
     if (lc_thread_.joinable()) {
         lc_thread_.join();
     }
+}
+
+// ---------------------------------------------------------------------------
+// Parameter helpers
+// ---------------------------------------------------------------------------
+
+void GicpSlamNode::rebuildCovScale(double pos_scale, double rot_scale) {
+    cov_scale_ <<
+        std::sqrt(pos_scale),
+        std::sqrt(pos_scale),
+        std::sqrt(pos_scale),
+        std::sqrt(rot_scale),
+        std::sqrt(rot_scale),
+        std::sqrt(rot_scale);
+}
+
+void GicpSlamNode::rebuildCovNoiseFloor(double floor_m, double floor_deg) {
+    const double rad_per_deg = M_PI / 180.0;
+    cov_noise_floor_ <<
+        std::pow(floor_m, 2),
+        std::pow(floor_m, 2),
+        std::pow(floor_m, 2),
+        std::pow(floor_deg * rad_per_deg, 2),
+        std::pow(floor_deg * rad_per_deg, 2),
+        std::pow(floor_deg * rad_per_deg, 2);
 }
 
 // ---------------------------------------------------------------------------
@@ -767,12 +755,7 @@ bool GicpSlamNode::processLidarOdometry(
     // Used for the Mahalanobis gate below and then rotated to odom frame for publication.
     Info6d cov_anchor = Info6d::Identity();
     if (passed) {
-        const Info6d H_reg = gicp.information + 1e-6 * Info6d::Identity();
-        cov_anchor = H_reg.inverse();
-        if (gicp.num_inliers > 0) {
-            cov_anchor *= static_cast<double>(gicp.num_inliers);
-        }
-        cov_anchor = cov_scale_.asDiagonal() * cov_anchor * cov_scale_.asDiagonal();
+        cov_anchor = lidar_utils::computeGicpCovariance(gicp, cov_scale_);
     }
 
     // --- Quality gate 4: Mahalanobis check vs dead-reckoning ---
@@ -820,11 +803,7 @@ bool GicpSlamNode::processLidarOdometry(
             // GICP does not accumulate into T_odom_anchor_ across anchor resets and
             // cause leaf map frames to diverge from the zeroed node pose used by the
             // pose graph and visualization.
-            Pose6d p = lidar_utils::isometryToPose(last_lidar_odom_pose_);
-            p[kPoseIdxZ]  = 0.0;
-            p[kPoseIdxRX] = 0.0;
-            p[kPoseIdxRY] = 0.0;
-            last_lidar_odom_pose_ = lidar_utils::poseToIsometry(p);
+            last_lidar_odom_pose_ = lidar_utils::flatten2d(last_lidar_odom_pose_);
         }
 
         // Store covariance for the inter-node lidar odometry edge.
@@ -860,11 +839,7 @@ bool GicpSlamNode::processLidarOdometry(
         last_lidar_odom_pose_.linear() =
             Eigen::Quaterniond(last_lidar_odom_pose_.linear()).normalized().toRotationMatrix();
         if (!mode_3d_) {
-            Pose6d p = lidar_utils::isometryToPose(last_lidar_odom_pose_);
-            p[kPoseIdxZ]  = 0.0;
-            p[kPoseIdxRX] = 0.0;
-            p[kPoseIdxRY] = 0.0;
-            last_lidar_odom_pose_ = lidar_utils::poseToIsometry(p);
+            last_lidar_odom_pose_ = lidar_utils::flatten2d(last_lidar_odom_pose_);
         }
 
         HB_WARN_THROTTLE(this, get_clock(), 1000,
@@ -1026,9 +1001,7 @@ void GicpSlamNode::createNewNode(
         if (has_prev && has_prev_node_lidar_odom_) {
             Pose6d delta = lidar_utils::isometryToPose(prev_node_lidar_odom_delta_);
             if (!mode_3d_) {
-                delta[kPoseIdxZ]  = 0.0;
-                delta[kPoseIdxRX] = 0.0;
-                delta[kPoseIdxRY] = 0.0;
+                delta = lidar_utils::flatten2d(delta);
             }
 
             Info6d cov = prev_node_lidar_odom_cov_;
@@ -1050,11 +1023,7 @@ void GicpSlamNode::createNewNode(
         // resetAnchor() which changes both T_odom_anchor_ and sigma_dr_.
         prev_node_lidar_odom_delta_ = T_odom_anchor_.inverse() * last_lidar_odom_pose_;
         if (!mode_3d_) {
-            Pose6d p = lidar_utils::isometryToPose(prev_node_lidar_odom_delta_);
-            p[kPoseIdxZ]  = 0.0;
-            p[kPoseIdxRX] = 0.0;
-            p[kPoseIdxRY] = 0.0;
-            prev_node_lidar_odom_delta_ = lidar_utils::poseToIsometry(p);
+            prev_node_lidar_odom_delta_ = lidar_utils::flatten2d(prev_node_lidar_odom_delta_);
         }
         prev_node_lidar_odom_cov_   = has_lidar_odom_cov_ ? last_lidar_odom_cov_anchor_ : sigma_dr_;
         has_prev_node_lidar_odom_   = true;
@@ -1297,15 +1266,7 @@ void GicpSlamNode::lcThreadFunc() {
                 Pose6d delta =
                     lidar_utils::isometryToPose(result->T_target_source.inverse());
 
-                // Apply same covariance scaling as the odom GICP path:
-                // invert Hessian -> scale by inliers -> apply cov_scale_ -> add noise floor
-                // -> invert back to information matrix.
-                const Info6d H_reg = result->information + 1e-6 * Info6d::Identity();
-                Info6d cov_lc = H_reg.inverse();
-                if (result->num_inliers > 0) {
-                    cov_lc *= static_cast<double>(result->num_inliers);
-                }
-                cov_lc = cov_scale_.asDiagonal() * cov_lc * cov_scale_.asDiagonal();
+                Info6d cov_lc = lidar_utils::computeGicpCovariance(*result, cov_scale_);
                 cov_lc += cov_noise_floor_.asDiagonal();
 
                 Info6d information;

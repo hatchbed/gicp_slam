@@ -150,5 +150,17 @@ Pose6d isometryToPose(const Eigen::Isometry3d& T);
 // Compute the relative pose of 'to' in the frame of 'from'.
 Pose6d relativePose(const Pose6d& from, const Pose6d& to);
 
+// Compute GICP covariance from a registration result:
+//   C = diag(s) * (H + 1e-6*I)^-1 * num_inliers * diag(s)
+// Noise floor is NOT applied; caller adds it as needed.
+Info6d computeGicpCovariance(
+    const RegistrationResult& result,
+    const Eigen::Matrix<double, 6, 1>& cov_scale);
+
+// Project to a pure 2D (x, y, yaw) pose: z and tilt axes (rx, ry) are zeroed.
+// Caller is responsible for gating on mode_3d_.
+Eigen::Isometry3d flatten2d(const Eigen::Isometry3d& T);
+Pose6d            flatten2d(const Pose6d& pose);
+
 }  // namespace lidar_utils
 }  // namespace gicp_slam

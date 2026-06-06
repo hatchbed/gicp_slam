@@ -155,6 +155,9 @@ private:
 
     void checkPubTimeout();
 
+    void rebuildCovScale(double pos_scale, double rot_scale);
+    void rebuildCovNoiseFloor(double floor_m, double floor_deg);
+
     // Publish graph node/edge markers. Called with graph_mutex_ held.
     void publishGraphMarkers(const rclcpp::Time& stamp);
 

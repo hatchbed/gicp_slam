@@ -314,5 +314,33 @@ Pose6d relativePose(const Pose6d& from, const Pose6d& to) {
     return isometryToPose(T_from_to);
 }
 
+Info6d computeGicpCovariance(
+    const RegistrationResult& result,
+    const Eigen::Matrix<double, 6, 1>& cov_scale) {
+    const Info6d H_reg = result.information + 1e-6 * Info6d::Identity();
+    Info6d cov = H_reg.inverse();
+    if (result.num_inliers > 0) {
+        cov *= static_cast<double>(result.num_inliers);
+    }
+    return cov_scale.asDiagonal() * cov * cov_scale.asDiagonal();
+}
+
+Eigen::Isometry3d flatten2d(const Eigen::Isometry3d& T) {
+    Eigen::Isometry3d out = Eigen::Isometry3d::Identity();
+    out.translation().x() = T.translation().x();
+    out.translation().y() = T.translation().y();
+    const double yaw = std::atan2(T.linear()(1, 0), T.linear()(0, 0));
+    out.linear() = Eigen::AngleAxisd(yaw, Eigen::Vector3d::UnitZ()).toRotationMatrix();
+    return out;
+}
+
+Pose6d flatten2d(const Pose6d& pose) {
+    Pose6d out = pose;
+    out[kPoseIdxZ]  = 0.0;
+    out[kPoseIdxRX] = 0.0;
+    out[kPoseIdxRY] = 0.0;
+    return out;
+}
+
 }  // namespace lidar_utils
 }  // namespace gicp_slam
