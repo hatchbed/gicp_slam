@@ -281,7 +281,7 @@ private:
     int    init_top_m_gicp_            = 5;     // top-M NCC peaks to attempt coarse+fine GICP
     double init_merge_trans_threshold_ = 1.0;   // [m] max translation diff to merge hypotheses
     double init_merge_rot_threshold_   = 0.2;   // [rad] max rotation diff to merge hypotheses
-    double init_min_inlier_percent_    = 80.0;  // min inlier percent [0,100] for positive overlap vote
+    double init_min_inlier_percent_    = 80.0;  // min inlier percent for positive overlap vote
     double init_contradiction_penalty_ = 2.0;   // weight applied to contradicting live nodes
     double init_partial_threshold_     = 0.3;   // aggregate score to enter PARTIAL state
     double init_accept_threshold_      = 0.6;   // aggregate score to attempt FOUND transition

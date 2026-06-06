@@ -349,7 +349,7 @@ void SlamGraph::optimize(int max_iterations) {
     // as floating/disconnected pre-FOUND, allowing its oldest node to be pinned.
     std::unordered_map<uint64_t, std::vector<uint64_t>> adj;
     for (const auto& edge : edges_) {
-        if (edge.type == EdgeType::PROVISIONAL) continue; // <-- EXCLUDE PROVISIONAL
+        if (edge.type == EdgeType::PROVISIONAL) continue;  // <-- EXCLUDE PROVISIONAL
         adj[edge.from_id].push_back(edge.to_id);
         adj[edge.to_id].push_back(edge.from_id);
     }

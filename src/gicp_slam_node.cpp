@@ -1556,8 +1556,10 @@ void GicpSlamNode::initThreadFunc() {
                     std::lock_guard<std::mutex> lock(graph_mutex_);
                     if (!graph_->hasNode(k_id)) continue;
                     T_live_k = lidar_utils::poseToIsometry(*graph_->getNode(k_id).pose);
-                    // Extract cloud (in a real implementation you might cache these in the thread to avoid re-extracting)
-                    cloud_k = lidar_utils::extractSourceCloud(*graph_->getNode(k_id).leaf_map, 1, num_threads_);
+                    // Extract cloud (in a real implementation you might cache these in the thread
+                    // to avoid re-extracting)
+                    cloud_k = lidar_utils::extractSourceCloud(*graph_->getNode(k_id).leaf_map, 1,
+                                                              num_threads_);
                 }
 
                 Eigen::Isometry3d T_map_live_k = hyp.T_map_live_subgraph * T_live_k;
@@ -1573,7 +1575,8 @@ void GicpSlamNode::initThreadFunc() {
                     for (const auto& [m_id, m_node] : graph_->nodes()) {
                         if (!m_node.is_loaded) continue;
                         Eigen::Isometry3d T_map_m_cand = lidar_utils::poseToIsometry(*m_node.pose);
-                        double dist = (T_map_m_cand.translation().head<2>() - T_map_live_k.translation().head<2>()).norm();
+                        double dist = (T_map_m_cand.translation().head<2>() -
+                                       T_map_live_k.translation().head<2>()).norm();
 
                         if (dist < min_dist) {
                             min_dist = dist;
@@ -1604,13 +1607,14 @@ void GicpSlamNode::initThreadFunc() {
             if (evaluated == 0) {
                 hyp.aggregate_score = 0.0f;
             } else {
-                hyp.aggregate_score = static_cast<float>(hyp.supporters - init_contradiction_penalty_ * hyp.contradictors) / evaluated;
+                hyp.aggregate_score = static_cast<float>(
+                    hyp.supporters - init_contradiction_penalty_ * hyp.contradictors) / evaluated;
             }
         }
 
         // 8. Select Best and Transition
-        std::sort(hypotheses_.begin(), hypotheses_.end(),
-                  [](const InitHypothesis& a, const InitHypothesis& b) { return a.aggregate_score > b.aggregate_score; });
+        std::sort(hypotheses_.begin(), hypotheses_.end(), [](const auto& a, const auto& b) {
+            return a.aggregate_score > b.aggregate_score; });
 
         if (!hypotheses_.empty()) {
             const auto& best_hyp = hypotheses_[0];
@@ -1697,8 +1701,7 @@ void GicpSlamNode::initThreadFunc() {
                     lc_cv_.notify_one();
                 }
                 return;
-            }
-            else if (score_best >= init_partial_threshold_) {
+            } else if (score_best >= init_partial_threshold_) {
                 // PARTIAL Transition
                 init_state_ = InitState::PARTIAL;
 
@@ -1706,14 +1709,17 @@ void GicpSlamNode::initThreadFunc() {
                 // in RViz, but Ceres will ignore it entirely.
                 graph_->clearProvisionalEdges();
                 Pose6d delta = lidar_utils::isometryToPose(best_hyp.T_seed_verified.inverse());
-                graph_->addProvisionalEdge(best_hyp.seed_live_id, best_hyp.seed_map_id, delta, best_hyp.seed_information);
+                graph_->addProvisionalEdge(best_hyp.seed_live_id, best_hyp.seed_map_id, delta,
+                                           best_hyp.seed_information);
 
                 // Speculative TF Update: set T_provisional_offset_ and recompute
                 // T_map_odom_ atomically so broadcastMapOdomTf() never sees a
                 // T_map_odom_ computed from the stale offset.
                 updateMapOdomTf(best_hyp.T_map_live_subgraph);
 
-                HB_INFO_THROTTLE(this, get_clock(), 5000, "Initialization PARTIAL: best score {:.2f} (gap {:.2f})", score_best, gap);
+                HB_INFO_THROTTLE(this, get_clock(), 5000,
+                                 "Initialization PARTIAL: best score {:.2f} (gap {:.2f})",
+                                 score_best, gap);
             }
         }
     }
@@ -1738,7 +1744,8 @@ void GicpSlamNode::updateMapOdomTf(std::optional<Eigen::Isometry3d> new_provisio
     }
     if (init_state_ == InitState::PARTIAL) {
         // T_node_opt is relative to live graph origin. Apply speculative global offset.
-        T_map_odom_ = T_provisional_offset_ * T_map_node_opt * latest_node_anchor_odom_pose_.inverse();
+        T_map_odom_ = T_provisional_offset_ * T_map_node_opt *
+                      latest_node_anchor_odom_pose_.inverse();
     } else {
         T_map_odom_ = T_map_node_opt * latest_node_anchor_odom_pose_.inverse();
     }
