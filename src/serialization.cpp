@@ -29,6 +29,7 @@
 #include <gicp_slam/serialization.h>
 
 #include <algorithm>
+#include <cstdio>
 #include <cstdint>
 #include <cstring>
 #include <vector>
@@ -254,9 +255,13 @@ bool saveToFile(const std::string& path, const SlamGraph& graph) {
     const uint64_t num_nodes = save_ids.size();
     const uint64_t num_edges = save_edges.size();
 
+    // Write to a temp file first; rename on success so a failed write never
+    // truncates the existing map.
+    const std::string tmp_path = path + ".tmp";
+
     try {
         H5::Exception::dontPrint();
-        H5::H5File file(path, H5F_ACC_TRUNC);
+        H5::H5File file(tmp_path, H5F_ACC_TRUNC);
 
         // Root attributes: version, mode, voxel sizes
         H5::DataSpace scalar(H5S_SCALAR);
@@ -422,6 +427,13 @@ bool saveToFile(const std::string& path, const SlamGraph& graph) {
     }
     catch (const H5::Exception& e) {
         HB_ERROR("graph", "save: HDF5 error writing '{}': {}", path, e.getDetailMsg());
+        std::remove(tmp_path.c_str());
+        return false;
+    }
+
+    if (std::rename(tmp_path.c_str(), path.c_str()) != 0) {
+        HB_ERROR("graph", "save: could not rename '{}' to '{}'", tmp_path, path);
+        std::remove(tmp_path.c_str());
         return false;
     }
 

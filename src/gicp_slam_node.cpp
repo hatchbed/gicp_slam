@@ -1683,7 +1683,7 @@ void GicpSlamNode::initThreadFunc() {
                     graph_->addLoopClosureEdge(best_hyp.seed_live_id, best_hyp.seed_map_id,
                                                delta, best_hyp.seed_information);
 
-                    if (!localization_only_) graph_->unlockLoadedNodes();
+                    if (!graph_->isLocalizationOnly()) graph_->unlockLoadedNodes();
 
                     // 4. Optimize then bracket the published data with two TF
                     //    broadcasts: one at now() so RViz lookups for the current

@@ -208,8 +208,9 @@ RegistrationResult registerRaw(
     out.information     = r.H;
     out.converged       = r.converged;
     out.num_inliers     = r.num_inliers;
-    out.inlier_percent  = (100.0 * r.num_inliers) / source.size();
-    out.error           = r.error / r.num_inliers;
+    out.inlier_percent  = source.size() > 0 ? (100.0 * r.num_inliers) / source.size() : 0.0;
+    out.error           = r.num_inliers > 0 ? r.error / r.num_inliers
+                                            : std::numeric_limits<double>::infinity();
     return out;
 }
 
