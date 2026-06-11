@@ -177,12 +177,14 @@ void SlamGraph::addLoopClosureEdge(
     if (from_it == nodes_.end()) {
         HB_WARN("graph", "Failed to add loop closure {} -> {}:  Node {} not found.",
                 from, to, from);
+        return;
     }
 
     auto to_it = nodes_.find(to);
     if (to_it == nodes_.end()) {
         HB_WARN("graph", "Failed to add loop closure {} -> {}:  Node {} not found.",
                 from, to, to);
+        return;
     }
 
     addEdge(EdgeType::LOOP_CLOSURE, from, to, delta, information);

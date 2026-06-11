@@ -28,6 +28,7 @@
 
 #include <gicp_slam/gicp_slam_node.h>
 
+#include <algorithm>
 #include <chrono>
 #include <cmath>
 #include <limits>
@@ -1380,6 +1381,18 @@ void GicpSlamNode::initThreadFunc() {
         Eigen::Isometry3d T_live_node;
         {
             std::lock_guard<std::mutex> lock(graph_mutex_);
+
+            // Purge hypotheses whose seed nodes have been removed (startup
+            // provisional replacement, strict temp eviction). A stale seed
+            // must not reach the FOUND/PARTIAL edge creation below.
+            hypotheses_.erase(
+                std::remove_if(hypotheses_.begin(), hypotheses_.end(),
+                    [this](const InitHypothesis& h) {
+                        return !graph_->hasNode(h.seed_live_id) ||
+                               !graph_->hasNode(h.seed_map_id);
+                    }),
+                hypotheses_.end());
+
             if (!graph_->hasNode(live_id)) continue;
             T_live_node = lidar_utils::poseToIsometry(*graph_->getNode(live_id).pose);
             for (const auto& [id, node] : graph_->nodes()) {
@@ -1594,7 +1607,14 @@ void GicpSlamNode::initThreadFunc() {
             {
                 std::lock_guard<std::mutex> lock(graph_mutex_);
 
-                if (score_best >= init_accept_threshold_ && gap >= init_gap_threshold_) {
+                // The seed nodes can be removed between the snapshot purge and
+                // this decision (e.g. createNewNode replacing the startup
+                // provisional node); a stale hypothesis must not create edges.
+                const bool seeds_exist = graph_->hasNode(best_hyp.seed_live_id) &&
+                                         graph_->hasNode(best_hyp.seed_map_id);
+
+                if (seeds_exist &&
+                    score_best >= init_accept_threshold_ && gap >= init_gap_threshold_) {
                     // FOUND Transition
                     found = true;
                     init_state_ = InitState::FOUND;
@@ -1643,7 +1663,7 @@ void GicpSlamNode::initThreadFunc() {
                             best_hyp.seed_map_id, live_ids_to_requeue.size());
                     slam_anchored_pub_->publish(std_msgs::msg::Bool{}.set__data(true));
                     init_running_ = false;
-                } else if (score_best >= init_partial_threshold_) {
+                } else if (seeds_exist && score_best >= init_partial_threshold_) {
                     // PARTIAL Transition
                     init_state_ = InitState::PARTIAL;
 
