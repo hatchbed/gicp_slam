@@ -331,7 +331,9 @@ private:
     Eigen::Isometry3d T_odom_anchor_ = Eigen::Isometry3d::Identity();
 
     // Dead-reckoning pose relative to the current anchor start, integrated from
-    // the twist input. Reset to Identity on every anchor reset or node creation.
+    // the twist input. On every anchor reset it is re-expressed in the new
+    // anchor frame (chained through the scan-time DR pose) so that motion
+    // integrated past the scan stamp is preserved rather than dropped.
     // Used directly as the GICP initial guess and for the frame gate.
     Eigen::Isometry3d T_anchor_dr_ = Eigen::Isometry3d::Identity();
 

@@ -900,7 +900,13 @@ void GicpSlamNode::resetAnchor(
     // Re-express all buffered dead reckoning poses in the new dead reckoning anchor frame.
     pose_buffer_.applyTransform(T_dr_at_scan.inverse());
 
-    T_anchor_dr_                = Eigen::Isometry3d::Identity();
+    // Chain the live DR pose into the new anchor frame rather than resetting to
+    // Identity: twists newer than the scan stamp have already been integrated
+    // into T_anchor_dr_, and zeroing it would silently drop that motion,
+    // leaving subsequent integration (and the poses it pushes into the buffer)
+    // offset from the re-expressed buffer entries by up to a scan period of
+    // travel on every re-anchor.
+    T_anchor_dr_                = T_dr_at_scan.inverse() * T_anchor_dr_;
     T_anchor_dr_at_last_merge_  = Eigen::Isometry3d::Identity();
     T_anchor_dr_at_last_odom_   = Eigen::Isometry3d::Identity();
     last_lidar_odom_pose_       = T_odom_anchor_;
