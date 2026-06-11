@@ -297,7 +297,10 @@ private:
     SlamGraph::Ptr graph_;
 
     // Initialization state; NONE when no map was loaded at startup.
-    InitState init_state_ = InitState::NONE;
+    // Atomic because it is written by the init thread and read from the main
+    // and LC threads under varying locks. State transitions that must stay
+    // consistent with graph contents are additionally made under graph_mutex_.
+    std::atomic<InitState> init_state_{InitState::NONE};
 
     // Aggregate BEV elevation image built from all loaded nodes at init-thread startup.
     BevImage aggregate_bev_;

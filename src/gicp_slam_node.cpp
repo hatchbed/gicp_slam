@@ -1587,11 +1587,16 @@ void GicpSlamNode::initThreadFunc() {
             // the graph lock is released; populated only on FOUND transition.
             std::vector<uint64_t> live_ids_to_requeue;
 
+            // Set inside the locked scope on the FOUND transition; checked after
+            // the lock is released so init_state_ is not re-read unlocked.
+            bool found = false;
+
             {
                 std::lock_guard<std::mutex> lock(graph_mutex_);
 
                 if (score_best >= init_accept_threshold_ && gap >= init_gap_threshold_) {
                     // FOUND Transition
+                    found = true;
                     init_state_ = InitState::FOUND;
 
                     // 1. Rigidly snap the live graph to the global map frame
@@ -1638,12 +1643,32 @@ void GicpSlamNode::initThreadFunc() {
                             best_hyp.seed_map_id, live_ids_to_requeue.size());
                     slam_anchored_pub_->publish(std_msgs::msg::Bool{}.set__data(true));
                     init_running_ = false;
+                } else if (score_best >= init_partial_threshold_) {
+                    // PARTIAL Transition
+                    init_state_ = InitState::PARTIAL;
+
+                    // We keep the provisional edge strictly for visualization/debugging
+                    // in RViz, but Ceres will ignore it entirely.
+                    graph_->clearProvisionalEdges();
+                    Pose6d delta =
+                        lidar_utils::isometryToPose(best_hyp.T_seed_verified.inverse());
+                    graph_->addProvisionalEdge(best_hyp.seed_live_id, best_hyp.seed_map_id,
+                                               delta, best_hyp.seed_information);
+
+                    // Speculative TF Update: set T_provisional_offset_ and recompute
+                    // T_map_odom_ atomically so broadcastMapOdomTf() never sees a
+                    // T_map_odom_ computed from the stale offset.
+                    updateMapOdomTf(best_hyp.T_map_live_subgraph);
+
+                    HB_INFO_THROTTLE(this, get_clock(), 5000,
+                                     "Initialization PARTIAL: best score {:.2f} (gap {:.2f})",
+                                     score_best, gap);
                 }
             }  // graph_mutex_ released
 
             // Re-queue pre-FOUND live nodes outside the graph lock so cloud
             // extraction doesn't block the main thread.
-            if (init_state_ == InitState::FOUND) {
+            if (found) {
                 for (uint64_t live_id : live_ids_to_requeue) {
                     VoxelMap::Ptr leaf_map;
                     {
@@ -1662,25 +1687,6 @@ void GicpSlamNode::initThreadFunc() {
                     lc_cv_.notify_one();
                 }
                 return;
-            } else if (score_best >= init_partial_threshold_) {
-                // PARTIAL Transition
-                init_state_ = InitState::PARTIAL;
-
-                // We keep the provisional edge strictly for visualization/debugging
-                // in RViz, but Ceres will ignore it entirely.
-                graph_->clearProvisionalEdges();
-                Pose6d delta = lidar_utils::isometryToPose(best_hyp.T_seed_verified.inverse());
-                graph_->addProvisionalEdge(best_hyp.seed_live_id, best_hyp.seed_map_id, delta,
-                                           best_hyp.seed_information);
-
-                // Speculative TF Update: set T_provisional_offset_ and recompute
-                // T_map_odom_ atomically so broadcastMapOdomTf() never sees a
-                // T_map_odom_ computed from the stale offset.
-                updateMapOdomTf(best_hyp.T_map_live_subgraph);
-
-                HB_INFO_THROTTLE(this, get_clock(), 5000,
-                                 "Initialization PARTIAL: best score {:.2f} (gap {:.2f})",
-                                 score_best, gap);
             }
         }
     }
