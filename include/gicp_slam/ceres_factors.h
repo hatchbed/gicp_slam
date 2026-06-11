@@ -161,12 +161,13 @@ struct PoseGraphFactor3d {
             to[kPoseIdxY] - from[kPoseIdxY],
             to[kPoseIdxZ] - from[kPoseIdxZ]
         };
-        // R_from is column-major (Ceres convention): R_from[r + 3*c]
+        // R_from is column-major (Ceres convention): R_from[i + 3*j] = R(i, j).
+        // (R^T * dt)[r] = sum_c R(c, r) * dt[c], so index R_from[c + 3*r].
         T pred_t[3];
         for (int r = 0; r < 3; ++r) {
             pred_t[r] = T(0);
             for (int c = 0; c < 3; ++c) {
-                pred_t[r] += R_from[r + 3 * c] * dt[c];  // R^T * dt (rows of R^T = cols of R)
+                pred_t[r] += R_from[c + 3 * r] * dt[c];
             }
         }
 
