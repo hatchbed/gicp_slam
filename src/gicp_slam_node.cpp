@@ -980,8 +980,19 @@ void GicpSlamNode::createNewNode(
             has_prev_node_lidar_odom_ = false;
         }
 
-        // Node pose in map frame = T_map_odom * T_odom_anchor (the anchor origin)
-        const Eigen::Isometry3d T_map_node = T_map_odom_ * T_odom_anchor_;
+        // Node pose = T_graph_odom * T_odom_anchor (the anchor origin), where
+        // T_graph_odom excludes the speculative provisional offset: live node
+        // poses are always stored in the live-graph frame. During PARTIAL the
+        // broadcast T_map_odom_ includes T_provisional_offset_, which
+        // updateMapOdomTf() re-applies on top of the node pose; baking it into
+        // the pose as well would apply it twice and make map->odom jump by the
+        // full offset on every node creation and again on FOUND.
+        Eigen::Isometry3d T_graph_odom = T_map_odom_;
+        if (init_state_ == InitState::PARTIAL) {
+            std::lock_guard<std::mutex> tf_lock(tf_mutex_);
+            T_graph_odom = T_provisional_offset_.inverse() * T_map_odom_;
+        }
+        const Eigen::Isometry3d T_map_node = T_graph_odom * T_odom_anchor_;
         Pose6d pose = lidar_utils::isometryToPose(T_map_node);
 
         const bool     has_prev = graph_->nodeCount() > 0;
@@ -1353,6 +1364,13 @@ void GicpSlamNode::initThreadFunc() {
     fine_setting.max_iterations              = gicp_max_iterations_;
     fine_setting.num_threads                 = num_threads_;
 
+    // Most recently announced PARTIAL anchor, used to log the initial PARTIAL
+    // transition and subsequent anchor changes (new seed or moved transform).
+    bool              partial_announced     = false;
+    uint64_t          last_partial_seed_live = 0;
+    uint64_t          last_partial_seed_map  = 0;
+    Eigen::Isometry3d last_partial_T         = Eigen::Isometry3d::Identity();
+
     while (true) {
         uint64_t live_id;
         small_gicp::PointCloud::Ptr live_cloud;
@@ -1604,6 +1622,10 @@ void GicpSlamNode::initThreadFunc() {
             // the lock is released so init_state_ is not re-read unlocked.
             bool found = false;
 
+            // Set inside the locked scope when a PARTIAL anchor is created or
+            // changes; triggers a prompt map cloud republish after the lock.
+            bool partial_anchor_changed = false;
+
             {
                 std::lock_guard<std::mutex> lock(graph_mutex_);
 
@@ -1613,7 +1635,17 @@ void GicpSlamNode::initThreadFunc() {
                 const bool seeds_exist = graph_->hasNode(best_hyp.seed_live_id) &&
                                          graph_->hasNode(best_hyp.seed_map_id);
 
-                if (seeds_exist &&
+                // FOUND requires the bridging loop closure to land on a true
+                // (full) live node. The startup provisional node contains only a
+                // single scan, so a hypothesis it seeds may anchor the speculative
+                // PARTIAL state but never FOUND; it is removed at the first true
+                // node creation, before any true-node hypothesis can exist.
+                const bool seed_is_true_node =
+                    seeds_exist &&
+                    (!startup_provisional_id_ ||
+                     best_hyp.seed_live_id != *startup_provisional_id_);
+
+                if (seed_is_true_node &&
                     score_best >= init_accept_threshold_ && gap >= init_gap_threshold_) {
                     // FOUND Transition
                     found = true;
@@ -1680,9 +1712,42 @@ void GicpSlamNode::initThreadFunc() {
                     // T_map_odom_ computed from the stale offset.
                     updateMapOdomTf(best_hyp.T_map_live_subgraph);
 
-                    HB_INFO_THROTTLE(this, get_clock(), 5000,
-                                     "Initialization PARTIAL: best score {:.2f} (gap {:.2f})",
-                                     score_best, gap);
+                    // Log the initial PARTIAL transition and anchor changes at
+                    // full rate; throttle re-scores of an unchanged anchor.
+                    const double anchor_dt =
+                        (best_hyp.T_map_live_subgraph.translation() -
+                         last_partial_T.translation()).norm();
+                    const double anchor_dr = std::abs(Eigen::AngleAxisd(
+                        last_partial_T.linear().transpose() *
+                        best_hyp.T_map_live_subgraph.linear()).angle());
+                    const bool seed_changed =
+                        best_hyp.seed_live_id != last_partial_seed_live ||
+                        best_hyp.seed_map_id != last_partial_seed_map;
+                    const bool anchor_moved =
+                        anchor_dt > init_merge_trans_threshold_ ||
+                        anchor_dr > init_merge_rot_threshold_;
+
+                    if (!partial_announced) {
+                        HB_INFO(this, "Initialization PARTIAL: anchored to map node {} via "
+                                "live node {} (score {:.2f}, gap {:.2f}).",
+                                best_hyp.seed_map_id, best_hyp.seed_live_id, score_best, gap);
+                        partial_anchor_changed = true;
+                    } else if (seed_changed || anchor_moved) {
+                        HB_INFO(this, "PARTIAL anchor changed: map node {} -> {} (moved "
+                                "{:.2f} m, {:.3f} rad, score {:.2f}, gap {:.2f}).",
+                                last_partial_seed_map, best_hyp.seed_map_id,
+                                anchor_dt, anchor_dr, score_best, gap);
+                        partial_anchor_changed = true;
+                    } else {
+                        HB_INFO_THROTTLE(this, get_clock(), 5000,
+                                         "Initialization PARTIAL: best score {:.2f} (gap {:.2f})",
+                                         score_best, gap);
+                    }
+
+                    partial_announced      = true;
+                    last_partial_seed_live = best_hyp.seed_live_id;
+                    last_partial_seed_map  = best_hyp.seed_map_id;
+                    last_partial_T         = best_hyp.T_map_live_subgraph;
                 }
             }  // graph_mutex_ released
 
@@ -1707,6 +1772,18 @@ void GicpSlamNode::initThreadFunc() {
                     lc_cv_.notify_one();
                 }
                 return;
+            }
+
+            if (partial_anchor_changed) {
+                // Republish the map cloud promptly so downstream consumers
+                // (e.g. costmap snapshot layers) re-mark in the corrected map
+                // frame instead of waiting for the publish timeout.
+                publish_heavy_pending_ = true;
+                {
+                    std::lock_guard<std::mutex> lock(lc_mutex_);
+                    lc_queue_.emplace(LC_WAKEUP_SENTINEL, nullptr);
+                }
+                lc_cv_.notify_one();
             }
         }
     }
@@ -1763,26 +1840,55 @@ void GicpSlamNode::checkPubTimeout() {
     }
 }
 
+std::unordered_map<uint64_t, MapNode> GicpSlamNode::displayNodes() {
+    std::unordered_map<uint64_t, MapNode> display = graph_->nodes();
+    if (init_state_ != InitState::PARTIAL) {
+        return display;
+    }
+
+    // Live node poses are stored in the live-graph frame. During PARTIAL the
+    // broadcast map->odom TF includes the speculative provisional offset, so
+    // apply the same offset here or published clouds and markers land
+    // displaced from the robot by the full offset.
+    Eigen::Isometry3d offset;
+    {
+        std::lock_guard<std::mutex> tf_lock(tf_mutex_);
+        offset = T_provisional_offset_;
+    }
+    for (auto& [id, node] : display) {
+        if (!node.is_loaded) {
+            // Deep-copy the pose: MapNode::pose is a shared_ptr and the graph's
+            // pose must not be modified.
+            node.pose = std::make_shared<Pose6d>(lidar_utils::isometryToPose(
+                offset * lidar_utils::poseToIsometry(*node.pose)));
+        }
+    }
+    return display;
+}
+
 void GicpSlamNode::publishGraphMarkers(const rclcpp::Time& stamp) {
     if (graph_pub_->get_subscription_count() > 0) {
-        graph_pub_->publish(
-            visualization::buildGraphMarkers(graph_->nodes(), graph_->edges(), map_frame_, stamp));
+        graph_pub_->publish(visualization::buildGraphMarkers(
+            displayNodes(), graph_->edges(), map_frame_, stamp));
     }
 }
 
 void GicpSlamNode::publishHeavy(const rclcpp::Time& stamp) {
-    const auto& nodes = graph_->nodes();
+    // Provisional-offset-adjusted copy so all published artifacts (map cloud,
+    // node markers, graph markers) agree with the broadcast map->odom TF.
+    const auto display = displayNodes();
 
     if (map_pub_->get_subscription_count() > 0) {
-        // Before the live graph is anchored to a loaded map, publish only live nodes so
-        // the costmap does not mark obstacles from a prebuilt map that is not yet aligned
-        // to the robot's position.
+        // Until at least a provisional anchor to the loaded map exists, publish only
+        // live nodes so the costmap does not mark obstacles from a prebuilt map that
+        // has no alignment to the robot's position. Once PARTIAL, the speculative
+        // alignment is broadcast on TF and the loaded nodes are included; downstream
+        // costmap layers self-correct if the hypothesis later changes.
         const bool live_only = (init_state_ == InitState::STARTUP ||
-                                init_state_ == InitState::SEARCHING ||
-                                init_state_ == InitState::PARTIAL);
+                                init_state_ == InitState::SEARCHING);
         if (live_only) {
             std::unordered_map<uint64_t, MapNode> live_nodes;
-            for (const auto& [id, node] : nodes) {
+            for (const auto& [id, node] : display) {
                 if (!node.is_loaded) {
                     live_nodes.emplace(id, node);
                 }
@@ -1791,12 +1897,12 @@ void GicpSlamNode::publishHeavy(const rclcpp::Time& stamp) {
                 live_nodes, map_frame_, stamp, map_publish_voxel_size_));
         } else {
             map_pub_->publish(visualization::buildMapCloud(
-                nodes, map_frame_, stamp, map_publish_voxel_size_));
+                display, map_frame_, stamp, map_publish_voxel_size_));
         }
     }
 
     if (map_markers_pub_->get_subscription_count() > 0) {
-        visualization::buildNodeColoredMapMarkers(node_colored_map_markers_, nodes, map_frame_,
+        visualization::buildNodeColoredMapMarkers(node_colored_map_markers_, display, map_frame_,
                                                   stamp);
         map_markers_pub_->publish(node_colored_map_markers_);
     }

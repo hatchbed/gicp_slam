@@ -37,6 +37,7 @@
 #include <queue>
 #include <string>
 #include <thread>
+#include <unordered_map>
 #include <utility>
 #include <vector>
 
@@ -157,6 +158,12 @@ private:
 
     void rebuildCovScale(double pos_scale, double rot_scale);
     void rebuildCovNoiseFloor(double floor_m, double floor_deg);
+
+    // Copy of the graph nodes for publishing, with live node poses shifted by
+    // the provisional offset during PARTIAL so published clouds and markers
+    // match the broadcast map->odom TF. Shifted poses are deep copies; the
+    // graph itself is never modified. Must be called with graph_mutex_ held.
+    std::unordered_map<uint64_t, MapNode> displayNodes();
 
     // Publish graph node/edge markers. Called with graph_mutex_ held.
     void publishGraphMarkers(const rclcpp::Time& stamp);
