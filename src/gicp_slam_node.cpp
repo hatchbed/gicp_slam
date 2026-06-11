@@ -1537,11 +1537,20 @@ void GicpSlamNode::initThreadFunc() {
 
         // 7. Re-score all hypotheses using all live nodes
         for (auto& hyp : hypotheses_) {
-            hyp.supporters = 0;
+            // The seed pair contributes an automatic positive vote: its GICP
+            // registration already passed the inlier gate when the hypothesis
+            // was created, so re-checking its own overlap would be redundant
+            // self-confirmation. A seed-only hypothesis therefore scores 1.0,
+            // enough for PARTIAL; FOUND additionally requires at least one
+            // supporter beyond the seed (checked at the transition below).
+            hyp.supporters = 1;
             hyp.contradictors = 0;
-            int evaluated = 0;
+            int evaluated = 1;
 
             for (uint64_t k_id : current_live_ids) {
+                if (k_id == hyp.seed_live_id) {
+                    continue;
+                }
                 Eigen::Isometry3d T_live_k;
                 small_gicp::PointCloud::Ptr cloud_k;
                 {
@@ -1596,12 +1605,9 @@ void GicpSlamNode::initThreadFunc() {
                 }
             }
 
-            if (evaluated == 0) {
-                hyp.aggregate_score = 0.0f;
-            } else {
-                hyp.aggregate_score = static_cast<float>(
-                    hyp.supporters - init_contradiction_penalty_ * hyp.contradictors) / evaluated;
-            }
+            // evaluated >= 1 always (seed auto-vote).
+            hyp.aggregate_score = static_cast<float>(
+                hyp.supporters - init_contradiction_penalty_ * hyp.contradictors) / evaluated;
         }
 
         // 8. Select Best and Transition
@@ -1645,7 +1651,12 @@ void GicpSlamNode::initThreadFunc() {
                     (!startup_provisional_id_ ||
                      best_hyp.seed_live_id != *startup_provisional_id_);
 
-                if (seed_is_true_node &&
+                // FOUND requires corroboration beyond the seed's own verified
+                // match: at least one other live node must support the
+                // hypothesis. A single-node match can only reach PARTIAL.
+                const bool corroborated = best_hyp.supporters >= 2;
+
+                if (seed_is_true_node && corroborated &&
                     score_best >= init_accept_threshold_ && gap >= init_gap_threshold_) {
                     // FOUND Transition
                     found = true;
