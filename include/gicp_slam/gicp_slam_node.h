@@ -344,10 +344,16 @@ private:
     // Accumulated pose covariance since the current anchor start, propagated
     // from the twist covariance at each onTwist call.  Resets to zero on
     // every anchor reset or node creation.  Used as the inter-node covariance
-    // for SLAM odometry edges and as sigma_twist in the Mahalanobis quality
-    // check.  In 2D mode only the (x, y, rz) sub-block is populated; in 3D
-    // mode the full 6x6 is used.
+    // for SLAM odometry edges and as the DR-covariance fallback in createNewNode.
+    // In 2D mode only the (x, y, rz) sub-block is populated; in 3D mode the
+    // full 6x6 is used.  Resets only on anchor reset.
     Info6d sigma_dr_ = Info6d::Zero();
+
+    // DR covariance accumulated since the last successful GICP registration (or
+    // since the last anchor reset, whichever is more recent).  Accumulates in
+    // sync with sigma_dr_ but resets on every successful registration so the
+    // Mahalanobis gate window always matches the innovation window (T_diff).
+    Info6d sigma_dr_gate_ = Info6d::Zero();
 
     // Inter-node lidar odom edge data saved at each node creation for the edge to the
     // next node. Delta = GICP-based or DR-based displacement from the saved anchor

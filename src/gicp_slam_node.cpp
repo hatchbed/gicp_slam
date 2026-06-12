@@ -466,7 +466,9 @@ void GicpSlamNode::onTwist(
         J.block<3, 3>(0, 0) = T_anchor_dr_.linear() * dt;
         J.block<3, 3>(3, 3) = T_anchor_dr_.linear() * dt;
 
-        sigma_dr_ += J * C_twist * J.transpose();
+        const Info6d dr_increment = J * C_twist * J.transpose();
+        sigma_dr_      += dr_increment;
+        sigma_dr_gate_ += dr_increment;
 
         // Integrate full 3D body-frame velocity
         T_anchor_dr_.translation() +=
@@ -505,12 +507,13 @@ void GicpSlamNode::onTwist(
              sin_h * dt,  cos_h * dt, 0.0,
              0.0,         0.0,        dt;
 
-        // Accumulate into the (x,y,rz) sub-block of sigma_dr_.
+        // Accumulate into the (x,y,rz) sub-block of sigma_dr_ and sigma_dr_gate_.
         const Eigen::Matrix3d block = J * C_twist * J.transpose();
         constexpr int idx[3] = {kPoseIdxX, kPoseIdxY, kPoseIdxRZ};
         for (int i = 0; i < 3; ++i) {
             for (int j = 0; j < 3; ++j) {
-                sigma_dr_(idx[i], idx[j]) += block(i, j);
+                sigma_dr_(idx[i], idx[j])      += block(i, j);
+                sigma_dr_gate_(idx[i], idx[j]) += block(i, j);
             }
         }
 
@@ -760,10 +763,11 @@ bool GicpSlamNode::processLidarOdometry(
     }
 
     // --- Quality gate 4: Mahalanobis check vs dead-reckoning ---
-    // sigma_dr_ is the accumulated pose covariance since the anchor start,
-    // already the right quantity (no B-A subtraction needed).
-    // Skip if sigma_dr_ is near zero (very first step in a new anchor period).
-    if (passed && sigma_dr_.trace() > 1e-10) {
+    // sigma_dr_gate_ accumulates since the last successful registration (or
+    // anchor reset), matching the innovation window T_diff = T_init^-1 * T_gicp
+    // which is also measured since the last success.
+    // Skip if sigma_dr_gate_ is near zero (very first scan in a new window).
+    if (passed && sigma_dr_gate_.trace() > 1e-10) {
         const Eigen::Isometry3d T_diff = T_init.inverse() * gicp.T_target_source;
         const Pose6d delta = lidar_utils::isometryToPose(T_diff);
 
@@ -772,13 +776,13 @@ bool GicpSlamNode::processLidarOdometry(
 
         double D2;
         if (mode_3d_) {
-            const Info6d S = cov_anchor_with_floor + sigma_dr_;
+            const Info6d S = cov_anchor_with_floor + sigma_dr_gate_;
             const Eigen::Map<const Eigen::Matrix<double, 6, 1>> d6(delta.data());
             D2 = d6.transpose() * S.ldlt().solve(d6);
         } else {
             const Eigen::Matrix3d cov_gicp_3 =
                 lidar_utils::extractXYYawInfo(cov_anchor_with_floor);
-            const Eigen::Matrix3d sigma_dr_3 = lidar_utils::extractXYYawInfo(sigma_dr_);
+            const Eigen::Matrix3d sigma_dr_3 = lidar_utils::extractXYYawInfo(sigma_dr_gate_);
             const Eigen::Matrix3d S = cov_gicp_3 + sigma_dr_3;
             const Eigen::Vector3d d3(delta[kPoseIdxX], delta[kPoseIdxY], delta[kPoseIdxRZ]);
             D2 = d3.transpose() * S.ldlt().solve(d3);
@@ -810,6 +814,10 @@ bool GicpSlamNode::processLidarOdometry(
         // Store covariance for the inter-node lidar odometry edge.
         last_lidar_odom_cov_anchor_ = cov_anchor;
         has_lidar_odom_cov_         = true;
+
+        // Reset the gate window so the next scan's innovation is measured from
+        // this successful registration, not from the anchor start.
+        sigma_dr_gate_ = Info6d::Zero();
 
         // Rotate covariance from anchor frame to odom frame, then add noise floor.
         // Cov_odom = J * cov_anchor * J^T + noise_floor,  J = diag(R, R), R = R_odom_anchor
@@ -911,6 +919,7 @@ void GicpSlamNode::resetAnchor(
     T_anchor_dr_at_last_odom_   = Eigen::Isometry3d::Identity();
     last_lidar_odom_pose_       = T_odom_anchor_;
     sigma_dr_                   = Info6d::Zero();
+    sigma_dr_gate_              = Info6d::Zero();
     has_lidar_odom_cov_         = false;
     last_lidar_odom_cov_anchor_ = Info6d::Zero();
     current_leaf_map_           = lidar_utils::makeVoxelMap(
