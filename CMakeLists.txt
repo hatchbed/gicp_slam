@@ -35,17 +35,6 @@ target_include_directories(${PROJECT_NAME} PUBLIC
   $<BUILD_INTERFACE:${CMAKE_CURRENT_SOURCE_DIR}/include>
   $<INSTALL_INTERFACE:include>
 )
-ament_target_dependencies(${PROJECT_NAME}
-  geometry_msgs
-  nav_msgs
-  rclcpp_components
-  sensor_msgs
-  std_msgs
-  std_srvs
-  tf2_eigen
-  tf2_ros
-  visualization_msgs
-)
 target_link_libraries(${PROJECT_NAME}
   Boost::boost
   Ceres::ceres
@@ -57,9 +46,18 @@ target_link_libraries(${PROJECT_NAME}
   hdf5::hdf5_cpp
   ${OpenCV_LIBS}
   rclcpp::rclcpp
+  rclcpp_components::component
   small_gicp::small_gicp
   TBB::tbb
   TBB::tbbmalloc
+  tf2_eigen::tf2_eigen
+  tf2_ros::tf2_ros
+  ${geometry_msgs_TARGETS}
+  ${nav_msgs_TARGETS}
+  ${sensor_msgs_TARGETS}
+  ${std_msgs_TARGETS}
+  ${std_srvs_TARGETS}
+  ${visualization_msgs_TARGETS}
 )
 
 rclcpp_components_register_node(${PROJECT_NAME}
