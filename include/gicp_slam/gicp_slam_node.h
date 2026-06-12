@@ -287,7 +287,7 @@ private:
     BevParams bev_params_;
 
     // Initialization against a loaded map
-    bool   bev_eval_enabled_           = true;  // run sub-step self-eval after building BEV map
+    bool   bev_eval_enabled_           = false;  // run sub-step self-eval after building BEV map
     int    init_top_m_gicp_            = 5;     // top-M NCC peaks to attempt coarse+fine GICP
     double init_merge_trans_threshold_ = 1.0;   // [m] max translation diff to merge hypotheses
     double init_merge_rot_threshold_   = 0.2;   // [rad] max rotation diff to merge hypotheses
