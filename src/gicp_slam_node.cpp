@@ -362,6 +362,8 @@ void GicpSlamNode::onInit() {
         std::bind(&GicpSlamNode::onSetLocalizationOnly, this,
                   std::placeholders::_1, std::placeholders::_2));
 
+    instr_window_start_ = std::chrono::steady_clock::now();
+
     lc_running_ = true;
     lc_thread_  = std::thread(&GicpSlamNode::lcThreadFunc, this);
 
@@ -430,6 +432,14 @@ void GicpSlamNode::onTwist(
 
     const double dt = (rclcpp::Time(stamp) - last_twist_stamp_).seconds();
     last_twist_stamp_ = rclcpp::Time(stamp);
+
+    // Phase 0: twist throughput. A large max inter-arrival gap relative to the
+    // nominal rate indicates dropped twists (best-effort QoS) while the scan
+    // callback hogged the single executor thread.
+    ++instr_twists_;
+    if (dt > 0.0 && dt < 1.0) {
+        instr_twist_gap_max_ = std::max(instr_twist_gap_max_, dt);
+    }
 
     // Skip stale messages and zero-dt steps (duplicate stamps)
     if (dt <= 0.0 || dt > 1.0) {
@@ -536,6 +546,45 @@ void GicpSlamNode::onTwist(
 }
 
 // ---------------------------------------------------------------------------
+// Phase 0 instrumentation
+// ---------------------------------------------------------------------------
+
+void GicpSlamNode::reportPipelineHealthIfDue() {
+    constexpr double kPeriod = 5.0;  // wall-clock reporting window [s]
+
+    const auto now = std::chrono::steady_clock::now();
+    const double elapsed = std::chrono::duration<double>(now - instr_window_start_).count();
+    if (elapsed < kPeriod) {
+        return;
+    }
+
+    const double duty       = 100.0 * (instr_busy_ns_ * 1e-9) / elapsed;
+    const double scan_hz    = instr_scans_ / elapsed;
+    const double twist_hz   = instr_twists_ / elapsed;
+    const double lag_mean_ms =
+        instr_scans_ ? 1000.0 * instr_lag_sum_ / static_cast<double>(instr_scans_) : 0.0;
+
+    HB_DEBUG(this,
+        "Pipeline health [{:.1f}s]: scans {} ({:.1f} Hz), onPointCloud duty {:.0f}%, "
+        "buffer lag mean {:.0f}ms max {:.0f}ms, lookup misses {}, twists {} ({:.1f} Hz, "
+        "max gap {:.0f}ms), odom failures {}, anchor resets {}",
+        elapsed, instr_scans_, scan_hz, duty, lag_mean_ms, 1000.0 * instr_lag_max_,
+        instr_lookup_miss_, instr_twists_, twist_hz, 1000.0 * instr_twist_gap_max_,
+        instr_odom_fail_, instr_anchor_reset_);
+
+    instr_window_start_  = now;
+    instr_busy_ns_       = 0.0;
+    instr_scans_         = 0;
+    instr_lag_sum_       = 0.0;
+    instr_lag_max_       = 0.0;
+    instr_lookup_miss_   = 0;
+    instr_odom_fail_     = 0;
+    instr_anchor_reset_  = 0;
+    instr_twists_        = 0;
+    instr_twist_gap_max_ = 0.0;
+}
+
+// ---------------------------------------------------------------------------
 // Point cloud callback
 // ---------------------------------------------------------------------------
 
@@ -546,6 +595,20 @@ void GicpSlamNode::onPointCloud(
         HB_WARN_THROTTLE(this, get_clock(), 5000, "Waiting for twist — dropping point cloud.");
         return;
     }
+
+    // Phase 0 instrumentation: measure wall-clock time spent in this callback
+    // (duty cycle) and emit a periodic health summary, covering every return path
+    // via RAII. Mirrors the odom-profiler guard below.
+    const auto instr_cb_start = std::chrono::steady_clock::now();
+    auto record_instr = [&]() {
+        instr_busy_ns_ += std::chrono::duration<double, std::nano>(
+            std::chrono::steady_clock::now() - instr_cb_start).count();
+        reportPipelineHealthIfDue();
+    };
+    struct InstrGuard {
+        decltype(record_instr)& f;
+        ~InstrGuard() { f(); }
+    } _instr{record_instr};
 
     // Odom profiler: one frame per scan; finalized before createNewNode so the
     // node-creation profiler starts fresh on the same thread-local instance.
@@ -567,6 +630,15 @@ void GicpSlamNode::onPointCloud(
     } _opg{flush_odom_prof};
 
     const rclcpp::Time scan_stamp(msg->header.stamp);
+
+    // Phase 0: scan count and dead-reckoning buffer lag (scan stamp vs newest
+    // integrated twist). A growing lag means the twist pipeline is falling behind.
+    ++instr_scans_;
+    if (const auto latest = pose_buffer_.latestStamp()) {
+        const double lag = (scan_stamp - *latest).seconds();
+        instr_lag_sum_ += lag;
+        instr_lag_max_  = std::max(instr_lag_max_, lag);
+    }
 
     profile_scope("tf_lookup");
     auto T_base_sensor = lookupBaseSensorTf(msg->header.frame_id, msg->header.stamp);
@@ -698,6 +770,7 @@ bool GicpSlamNode::processLidarOdometry(
     // stamp (e.g. scan arrived before the next twist message).
     const auto T_dr_opt = pose_buffer_.lookup(stamp);
     if (!T_dr_opt) {
+        ++instr_lookup_miss_;  // Phase 0: twist pipeline did not cover this scan
         HB_WARN_THROTTLE(this, get_clock(), 5000,
             "Pose buffer does not cover scan stamp {:.3f}s; buffer [{:.3f}, {:.3f}]s ({} entries);"
             " lidar odometry will use latest DR pose.",
@@ -848,6 +921,7 @@ bool GicpSlamNode::processLidarOdometry(
         lidar_odom_pub_->publish(odom_msg);
     } else {
         consecutive_failures_++;
+        ++instr_odom_fail_;
 
         // Best estimate: last known pose + DR delta since then (same as T_init)
         last_lidar_odom_pose_ = T_odom_anchor_ * T_init;
@@ -857,13 +931,24 @@ bool GicpSlamNode::processLidarOdometry(
             last_lidar_odom_pose_ = lidar_utils::flatten2d(last_lidar_odom_pose_);
         }
 
+        // Phase 0 failure correlation: was the initial guess stale (buffer lag),
+        // and how far did GICP move from it? A large innovation with low buffer
+        // lag points to degenerate geometry; a large lag points to a stale guess.
+        const Eigen::Isometry3d innov = T_init.inverse() * gicp.T_target_source;
+        const double innov_t = innov.translation().norm();
+        const double innov_r = Eigen::AngleAxisd(innov.linear()).angle();
+        double buf_lag = 0.0;
+        if (const auto latest = pose_buffer_.latestStamp()) {
+            buf_lag = (stamp - *latest).seconds();
+        }
         HB_WARN_THROTTLE(this, get_clock(), 1000,
-                         "Lidar odom quality gate failed "
-                         "(failures: {} / {}, inlier %: {:2f}, cond: {:.2f})",
+                         "Lidar odom quality gate failed (failures: {} / {}, inlier %: {:.2f}, "
+                         "cond: {:.2f}, buffer lag: {:.0f}ms, innovation: {:.3f}m {:.3f}rad)",
                          consecutive_failures_, max_consecutive_failures_, gicp.inlier_percent,
-                         gicp_condition);
+                         gicp_condition, 1000.0 * buf_lag, innov_t, innov_r);
 
         if (consecutive_failures_ >= max_consecutive_failures_) {
+            ++instr_anchor_reset_;  // Phase 0: drift-seam-inducing failure reset
             HB_WARN(this, "Anchor reset after {} consecutive failures.", consecutive_failures_);
             profile_scope("anchor_reset");
             resetAnchor(stamp, cloud_base);
@@ -1050,6 +1135,12 @@ void GicpSlamNode::createNewNode(
             }
 
             graph_->addOdometryEdge(prev_id, new_id, delta, information);
+
+            // Phase 0: flag the provenance of this odometry constraint. A
+            // DR-fallback edge marks an anchor period with no successful GICP --
+            // a drift seam the live subgraph cannot internally correct.
+            HB_DEBUG(this, "Odometry edge {} -> {} ({})", prev_id, new_id,
+                    prev_node_lidar_odom_from_gicp_ ? "GICP" : "DR-fallback");
         }
 
         // Save delta and covariance for the edge to the next node; must precede
@@ -1059,6 +1150,7 @@ void GicpSlamNode::createNewNode(
             prev_node_lidar_odom_delta_ = lidar_utils::flatten2d(prev_node_lidar_odom_delta_);
         }
         prev_node_lidar_odom_cov_   = has_lidar_odom_cov_ ? last_lidar_odom_cov_anchor_ : sigma_dr_;
+        prev_node_lidar_odom_from_gicp_ = has_lidar_odom_cov_;
         has_prev_node_lidar_odom_   = true;
 
         if (graph_->isLocalizationOnly()) {

@@ -29,6 +29,7 @@
 #pragma once
 
 #include <atomic>
+#include <chrono>
 #include <condition_variable>
 #include <limits>
 #include <memory>
@@ -363,6 +364,10 @@ private:
     Eigen::Isometry3d prev_node_lidar_odom_delta_ = Eigen::Isometry3d::Identity();
     Info6d            prev_node_lidar_odom_cov_   = Info6d::Zero();
     bool              has_prev_node_lidar_odom_   = false;
+    // Provenance of prev_node_lidar_odom_cov_: true if at least one GICP
+    // registration passed during the anchor period, false if it is the DR
+    // fallback. Logged at edge creation to flag drift seams in the graph.
+    bool              prev_node_lidar_odom_from_gicp_ = false;
 
     // Most recent successful GICP covariance in anchor frame (scaled, no noise floor).
     // Updated on each passing GICP registration; used for inter-node lidar odom edges.
@@ -391,6 +396,24 @@ private:
 
     int    consecutive_failures_ = 0;
     size_t odom_scan_count_     = 0;  // for odom profiler print interval
+
+    // --- Phase 0 instrumentation: pipeline health (single-threaded executor) ---
+    // Accumulated over a wall-clock window and reported by reportPipelineHealthIfDue().
+    // onTwist and onPointCloud run on the same thread today, so these need no locking.
+    std::chrono::steady_clock::time_point instr_window_start_{};
+    double instr_busy_ns_       = 0.0;  // wall-clock ns inside onPointCloud this window
+    size_t instr_scans_         = 0;    // scans entered this window
+    double instr_lag_sum_       = 0.0;  // sum of scan-stamp - newest-twist lag [s]
+    double instr_lag_max_       = 0.0;  // max lag this window [s]
+    size_t instr_lookup_miss_   = 0;    // pose-buffer lookup misses this window
+    size_t instr_odom_fail_     = 0;    // odom quality-gate failures this window
+    size_t instr_anchor_reset_  = 0;    // failure-triggered re-anchors (drift seams)
+    size_t instr_twists_        = 0;    // twist msgs this window
+    double instr_twist_gap_max_ = 0.0;  // max twist inter-arrival this window [s]
+
+    // Emit a periodic pipeline-health summary (duty cycle, buffer lag, twist/scan
+    // rates, failures) and reset the window. Called at the end of onPointCloud.
+    void reportPipelineHealthIfDue();
 
     // Best available lidar odom pose in odom frame. Updated by processLidarOdometry
     // on every scan: GICP result on success, last-GICP + DR delta on failure.
