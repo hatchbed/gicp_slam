@@ -364,6 +364,9 @@ void GicpSlamNode::onInit() {
 
     instr_window_start_ = std::chrono::steady_clock::now();
 
+    odom_running_ = true;
+    odom_thread_  = std::thread(&GicpSlamNode::odomThreadFunc, this);
+
     lc_running_ = true;
     lc_thread_  = std::thread(&GicpSlamNode::lcThreadFunc, this);
 
@@ -375,6 +378,12 @@ void GicpSlamNode::onInit() {
 }
 
 GicpSlamNode::~GicpSlamNode() {
+    odom_running_ = false;
+    odom_cv_.notify_all();
+    if (odom_thread_.joinable()) {
+        odom_thread_.join();
+    }
+
     init_running_ = false;
     init_cv_.notify_all();
     if (init_thread_.joinable()) {
@@ -420,6 +429,11 @@ void GicpSlamNode::rebuildCovNoiseFloor(double floor_m, double floor_deg) {
 void GicpSlamNode::onTwist(
     const geometry_msgs::msg::TwistWithCovarianceStamped::ConstSharedPtr& msg)
 {
+    // Runs on the executor thread; the odom worker reads/writes the same DR state.
+    // Hold dr_mutex_ for the whole (cheap) integration. This is the only thing that
+    // must stay responsive, and onPointCloud no longer blocks the executor thread.
+    std::lock_guard<std::mutex> dr_lock(dr_mutex_);
+
     const auto& stamp = msg->header.stamp;
     last_twist_ = msg->twist.twist;
 
@@ -558,30 +572,47 @@ void GicpSlamNode::reportPipelineHealthIfDue() {
         return;
     }
 
-    const double duty       = 100.0 * (instr_busy_ns_ * 1e-9) / elapsed;
-    const double scan_hz    = instr_scans_ / elapsed;
-    const double twist_hz   = instr_twists_ / elapsed;
+    // Cross-thread counters: twist stats live under dr_mutex_ (onTwist writes them);
+    // scan drops under odom_mutex_ (onPointCloud writes them). Snapshot+reset each
+    // under its own lock. The worker holds neither lock when it calls this.
+    size_t twists;
+    double twist_gap_max;
+    {
+        std::lock_guard<std::mutex> dr_lock(dr_mutex_);
+        twists               = instr_twists_;
+        twist_gap_max        = instr_twist_gap_max_;
+        instr_twists_        = 0;
+        instr_twist_gap_max_ = 0.0;
+    }
+    size_t scan_drops;
+    {
+        std::lock_guard<std::mutex> odom_lock(odom_mutex_);
+        scan_drops        = instr_scan_drops_;
+        instr_scan_drops_ = 0;
+    }
+
+    const double duty     = 100.0 * (instr_busy_ns_ * 1e-9) / elapsed;
+    const double scan_hz  = instr_scans_ / elapsed;
+    const double twist_hz = twists / elapsed;
     const double lag_mean_ms =
         instr_scans_ ? 1000.0 * instr_lag_sum_ / static_cast<double>(instr_scans_) : 0.0;
 
     HB_DEBUG(this,
-        "Pipeline health [{:.1f}s]: scans {} ({:.1f} Hz), onPointCloud duty {:.0f}%, "
+        "Pipeline health [{:.1f}s]: scans {} ({:.1f} Hz, {} dropped), odom duty {:.0f}%, "
         "buffer lag mean {:.0f}ms max {:.0f}ms, lookup misses {}, twists {} ({:.1f} Hz, "
         "max gap {:.0f}ms), odom failures {}, anchor resets {}",
-        elapsed, instr_scans_, scan_hz, duty, lag_mean_ms, 1000.0 * instr_lag_max_,
-        instr_lookup_miss_, instr_twists_, twist_hz, 1000.0 * instr_twist_gap_max_,
+        elapsed, instr_scans_, scan_hz, scan_drops, duty, lag_mean_ms, 1000.0 * instr_lag_max_,
+        instr_lookup_miss_, twists, twist_hz, 1000.0 * twist_gap_max,
         instr_odom_fail_, instr_anchor_reset_);
 
-    instr_window_start_  = now;
-    instr_busy_ns_       = 0.0;
-    instr_scans_         = 0;
-    instr_lag_sum_       = 0.0;
-    instr_lag_max_       = 0.0;
-    instr_lookup_miss_   = 0;
-    instr_odom_fail_     = 0;
-    instr_anchor_reset_  = 0;
-    instr_twists_        = 0;
-    instr_twist_gap_max_ = 0.0;
+    instr_window_start_ = now;
+    instr_busy_ns_      = 0.0;
+    instr_scans_        = 0;
+    instr_lag_sum_      = 0.0;
+    instr_lag_max_      = 0.0;
+    instr_lookup_miss_  = 0;
+    instr_odom_fail_    = 0;
+    instr_anchor_reset_ = 0;
 }
 
 // ---------------------------------------------------------------------------
@@ -591,25 +622,68 @@ void GicpSlamNode::reportPipelineHealthIfDue() {
 void GicpSlamNode::onPointCloud(
     const sensor_msgs::msg::PointCloud2::ConstSharedPtr& msg)
 {
-    if (!twist_initialized_) {
-        HB_WARN_THROTTLE(this, get_clock(), 5000, "Waiting for twist — dropping point cloud.");
-        return;
+    // Thin producer: keep only the newest scan (depth-1, keep-latest) and hand it
+    // to the odom worker, so the executor thread returns immediately and never
+    // starves onTwist. Under load the worker sheds the backlog by always taking
+    // the freshest scan.
+    {
+        std::lock_guard<std::mutex> lk(odom_mutex_);
+        if (pending_scan_) {
+            ++instr_scan_drops_;  // overwrote an unprocessed scan (load-shed)
+        }
+        pending_scan_ = msg;
     }
+    odom_cv_.notify_one();
+}
 
-    // Phase 0 instrumentation: measure wall-clock time spent in this callback
-    // (duty cycle) and emit a periodic health summary, covering every return path
-    // via RAII. Mirrors the odom-profiler guard below.
-    const auto instr_cb_start = std::chrono::steady_clock::now();
-    auto record_instr = [&]() {
+// ---------------------------------------------------------------------------
+// Odometry worker thread
+// ---------------------------------------------------------------------------
+
+void GicpSlamNode::odomThreadFunc() {
+    while (true) {
+        sensor_msgs::msg::PointCloud2::ConstSharedPtr msg;
+        {
+            std::unique_lock<std::mutex> lk(odom_mutex_);
+            odom_cv_.wait(lk, [this] {
+                return pending_scan_ != nullptr || !odom_running_;
+            });
+            if (!odom_running_ && pending_scan_ == nullptr) {
+                return;
+            }
+            msg = std::move(pending_scan_);
+            pending_scan_ = nullptr;
+        }
+        if (!msg) {
+            continue;
+        }
+
+        // Drop scans until the first twist establishes the dead-reckoning frame.
+        {
+            std::lock_guard<std::mutex> dr_lock(dr_mutex_);
+            if (!twist_initialized_) {
+                HB_WARN_THROTTLE(this, get_clock(), 5000,
+                                 "Waiting for twist — dropping point cloud.");
+                continue;
+            }
+        }
+
+        // Wall-clock processing time feeds the duty-cycle metric; then report.
+        const auto t0 = std::chrono::steady_clock::now();
+        processScan(msg);
         instr_busy_ns_ += std::chrono::duration<double, std::nano>(
-            std::chrono::steady_clock::now() - instr_cb_start).count();
+            std::chrono::steady_clock::now() - t0).count();
         reportPipelineHealthIfDue();
-    };
-    struct InstrGuard {
-        decltype(record_instr)& f;
-        ~InstrGuard() { f(); }
-    } _instr{record_instr};
+    }
+}
 
+// ---------------------------------------------------------------------------
+// Per-scan processing (odom worker thread)
+// ---------------------------------------------------------------------------
+
+void GicpSlamNode::processScan(
+    const sensor_msgs::msg::PointCloud2::ConstSharedPtr& msg)
+{
     // Odom profiler: one frame per scan; finalized before createNewNode so the
     // node-creation profiler starts fresh on the same thread-local instance.
     profile::push();
@@ -631,13 +705,20 @@ void GicpSlamNode::onPointCloud(
 
     const rclcpp::Time scan_stamp(msg->header.stamp);
 
-    // Phase 0: scan count and dead-reckoning buffer lag (scan stamp vs newest
-    // integrated twist). A growing lag means the twist pipeline is falling behind.
-    ++instr_scans_;
-    if (const auto latest = pose_buffer_.latestStamp()) {
-        const double lag = (scan_stamp - *latest).seconds();
-        instr_lag_sum_ += lag;
-        instr_lag_max_  = std::max(instr_lag_max_, lag);
+    // Snapshot DR-shared state under dr_mutex_: the latest twist (for deskew) and
+    // the buffer lag (scan stamp vs newest integrated twist). pose_buffer_ and
+    // last_twist_ are written concurrently by onTwist. A growing lag means the
+    // twist pipeline is falling behind.
+    geometry_msgs::msg::Twist twist_now;
+    {
+        std::lock_guard<std::mutex> dr_lock(dr_mutex_);
+        twist_now = last_twist_;
+        ++instr_scans_;
+        if (const auto latest = pose_buffer_.latestStamp()) {
+            const double lag = (scan_stamp - *latest).seconds();
+            instr_lag_sum_ += lag;
+            instr_lag_max_  = std::max(instr_lag_max_, lag);
+        }
     }
 
     profile_scope("tf_lookup");
@@ -653,9 +734,9 @@ void GicpSlamNode::onPointCloud(
         hatchbed_common::pointcloud::transformAndDeskewPointCloud(
             *msg,
             Eigen::Vector3d(
-                last_twist_.linear.x, last_twist_.linear.y, last_twist_.linear.z),
+                twist_now.linear.x, twist_now.linear.y, twist_now.linear.z),
             Eigen::Vector3d(
-                last_twist_.angular.x, last_twist_.angular.y, last_twist_.angular.z),
+                twist_now.angular.x, twist_now.angular.y, twist_now.angular.z),
             *T_base_sensor,
             cloud_base_msg);
     } else {
@@ -699,15 +780,23 @@ void GicpSlamNode::onPointCloud(
     }
 
     // Frame accumulation gate: skip frames where the robot hasn't moved enough.
-    const Eigen::Isometry3d T_delta = T_anchor_dr_at_last_merge_.inverse() * T_anchor_dr_;
+    // Snapshot T_anchor_dr_ once under dr_mutex_ and reuse it for the gate and the
+    // re-anchor distance check below.
+    Eigen::Isometry3d T_dr_now;
+    {
+        std::lock_guard<std::mutex> dr_lock(dr_mutex_);
+        T_dr_now = T_anchor_dr_;
+    }
+    const Eigen::Isometry3d T_delta = T_anchor_dr_at_last_merge_.inverse() * T_dr_now;
     const double frame_dist  = T_delta.translation().head<2>().norm();
     const double frame_angle = Eigen::AngleAxisd(T_delta.linear()).angle();
 
     if (frame_dist < frame_min_distance_ && frame_angle < frame_min_angle_) {
+        std::lock_guard<std::mutex> dr_lock(dr_mutex_);
         pose_buffer_.expireBefore(scan_stamp - rclcpp::Duration::from_seconds(1.0));
         return;
     }
-    T_anchor_dr_at_last_merge_ = T_anchor_dr_;
+    T_anchor_dr_at_last_merge_ = T_dr_now;
 
     // Insert frame into leaf voxelmap in anchor-local frame using the best
     // available pose estimate: GICP result on success, or last GICP + DR delta
@@ -723,7 +812,7 @@ void GicpSlamNode::onPointCloud(
 
     // Re-anchor on overlap/geometry failure (from processLidarOdometry) or distance
     if (!trigger_reanchor &&
-        T_anchor_dr_.translation().head<2>().norm() >= node_travel_distance_) {
+        T_dr_now.translation().head<2>().norm() >= node_travel_distance_) {
         trigger_reanchor = true;
     }
 
@@ -735,7 +824,10 @@ void GicpSlamNode::onPointCloud(
         createNewNode(scan_stamp, cloud_base);
     }
 
-    pose_buffer_.expireBefore(scan_stamp - rclcpp::Duration::from_seconds(1.0));
+    {
+        std::lock_guard<std::mutex> dr_lock(dr_mutex_);
+        pose_buffer_.expireBefore(scan_stamp - rclcpp::Duration::from_seconds(1.0));
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -765,21 +857,29 @@ bool GicpSlamNode::processLidarOdometry(
         return false;
     }
 
-    // Look up the dead-reckoning pose at the scan capture time. Falls back to
-    // the most recently integrated T_anchor_dr_ if the buffer doesn't cover the
-    // stamp (e.g. scan arrived before the next twist message).
-    const auto T_dr_opt = pose_buffer_.lookup(stamp);
-    if (!T_dr_opt) {
-        ++instr_lookup_miss_;  // Phase 0: twist pipeline did not cover this scan
-        HB_WARN_THROTTLE(this, get_clock(), 5000,
-            "Pose buffer does not cover scan stamp {:.3f}s; buffer [{:.3f}, {:.3f}]s ({} entries);"
-            " lidar odometry will use latest DR pose.",
-            stamp.seconds(),
-            pose_buffer_.earliestStamp().value_or(stamp).seconds(),
-            pose_buffer_.latestStamp().value_or(stamp).seconds(),
-            pose_buffer_.size());
+    // Look up the dead-reckoning pose at the scan capture time, and snapshot the
+    // gate covariance, under dr_mutex_ (pose_buffer_/T_anchor_dr_/sigma_dr_gate_ are
+    // written concurrently by onTwist). Falls back to the most recently integrated
+    // T_anchor_dr_ if the buffer doesn't cover the stamp (e.g. scan arrived before
+    // the next twist message). The lock is released before GICP runs.
+    Eigen::Isometry3d T_dr_at_scan;
+    Info6d            sigma_dr_gate_snap;
+    {
+        std::lock_guard<std::mutex> dr_lock(dr_mutex_);
+        const auto T_dr_opt = pose_buffer_.lookup(stamp);
+        if (!T_dr_opt) {
+            ++instr_lookup_miss_;  // twist pipeline did not cover this scan
+            HB_WARN_THROTTLE(this, get_clock(), 5000,
+                "Pose buffer does not cover scan stamp {:.3f}s; buffer [{:.3f}, {:.3f}]s "
+                "({} entries); lidar odometry will use latest DR pose.",
+                stamp.seconds(),
+                pose_buffer_.earliestStamp().value_or(stamp).seconds(),
+                pose_buffer_.latestStamp().value_or(stamp).seconds(),
+                pose_buffer_.size());
+        }
+        T_dr_at_scan       = T_dr_opt.value_or(T_anchor_dr_);
+        sigma_dr_gate_snap = sigma_dr_gate_;
     }
-    const Eigen::Isometry3d T_dr_at_scan = T_dr_opt.value_or(T_anchor_dr_);
 
     // Initial guess: last known pose (GICP result or DR estimate) + DR delta
     // since that pose. On the first call after an anchor reset, last_lidar_odom_pose_
@@ -846,7 +946,7 @@ bool GicpSlamNode::processLidarOdometry(
     // anchor reset), matching the innovation window T_diff = T_init^-1 * T_gicp
     // which is also measured since the last success.
     // Skip if sigma_dr_gate_ is near zero (very first scan in a new window).
-    if (passed && sigma_dr_gate_.trace() > 1e-10) {
+    if (passed && sigma_dr_gate_snap.trace() > 1e-10) {
         const Eigen::Isometry3d T_diff = T_init.inverse() * gicp.T_target_source;
         const Pose6d delta = lidar_utils::isometryToPose(T_diff);
 
@@ -855,13 +955,14 @@ bool GicpSlamNode::processLidarOdometry(
 
         double D2;
         if (mode_3d_) {
-            const Info6d S = cov_anchor_with_floor + sigma_dr_gate_;
+            const Info6d S = cov_anchor_with_floor + sigma_dr_gate_snap;
             const Eigen::Map<const Eigen::Matrix<double, 6, 1>> d6(delta.data());
             D2 = d6.transpose() * S.ldlt().solve(d6);
         } else {
             const Eigen::Matrix3d cov_gicp_3 =
                 lidar_utils::extractXYYawInfo(cov_anchor_with_floor);
-            const Eigen::Matrix3d sigma_dr_3 = lidar_utils::extractXYYawInfo(sigma_dr_gate_);
+            const Eigen::Matrix3d sigma_dr_3 =
+                lidar_utils::extractXYYawInfo(sigma_dr_gate_snap);
             const Eigen::Matrix3d S = cov_gicp_3 + sigma_dr_3;
             const Eigen::Vector3d d3(delta[kPoseIdxX], delta[kPoseIdxY], delta[kPoseIdxRZ]);
             D2 = d3.transpose() * S.ldlt().solve(d3);
@@ -895,8 +996,13 @@ bool GicpSlamNode::processLidarOdometry(
         has_lidar_odom_cov_         = true;
 
         // Reset the gate window so the next scan's innovation is measured from
-        // this successful registration, not from the anchor start.
-        sigma_dr_gate_ = Info6d::Zero();
+        // this successful registration, not from the anchor start. Subtract the
+        // snapshot (rather than zeroing) under dr_mutex_ so DR covariance that
+        // onTwist accumulated during the GICP computation is preserved.
+        {
+            std::lock_guard<std::mutex> dr_lock(dr_mutex_);
+            sigma_dr_gate_ -= sigma_dr_gate_snap;
+        }
 
         // Rotate covariance from anchor frame to odom frame, then add noise floor.
         // Cov_odom = J * cov_anchor * J^T + noise_floor,  J = diag(R, R), R = R_odom_anchor
@@ -938,8 +1044,11 @@ bool GicpSlamNode::processLidarOdometry(
         const double innov_t = innov.translation().norm();
         const double innov_r = Eigen::AngleAxisd(innov.linear()).angle();
         double buf_lag = 0.0;
-        if (const auto latest = pose_buffer_.latestStamp()) {
-            buf_lag = (stamp - *latest).seconds();
+        {
+            std::lock_guard<std::mutex> dr_lock(dr_mutex_);
+            if (const auto latest = pose_buffer_.latestStamp()) {
+                buf_lag = (stamp - *latest).seconds();
+            }
         }
         HB_WARN_THROTTLE(this, get_clock(), 1000,
                          "Lidar odom quality gate failed (failures: {} / {}, inlier %: {:.2f}, "
@@ -980,37 +1089,45 @@ void GicpSlamNode::resetAnchor(
     const rclcpp::Time& scan_stamp,
     const small_gicp::PointCloud::Ptr& cloud_base)
 {
-    const auto T_dr_opt = pose_buffer_.lookup(scan_stamp);
-    if (!T_dr_opt) {
-        HB_WARN_THROTTLE(this, get_clock(), 5000,
-            "Pose buffer does not cover scan stamp {:.3f}s; buffer [{:.3f}, {:.3f}]s ({} entries);"
-            " anchor reset will use latest DR pose.",
-            scan_stamp.seconds(),
-            pose_buffer_.earliestStamp().value_or(scan_stamp).seconds(),
-            pose_buffer_.latestStamp().value_or(scan_stamp).seconds(),
-            pose_buffer_.size());
+    // Re-express the DR state in the new anchor frame under dr_mutex_, since
+    // pose_buffer_/T_anchor_dr_/sigma_dr_* are written concurrently by onTwist.
+    // The lock is released before the (heavy) buildAnchorMap below.
+    Eigen::Isometry3d T_dr_at_scan;
+    {
+        std::lock_guard<std::mutex> dr_lock(dr_mutex_);
+        const auto T_dr_opt = pose_buffer_.lookup(scan_stamp);
+        if (!T_dr_opt) {
+            HB_WARN_THROTTLE(this, get_clock(), 5000,
+                "Pose buffer does not cover scan stamp {:.3f}s; buffer [{:.3f}, {:.3f}]s "
+                "({} entries); anchor reset will use latest DR pose.",
+                scan_stamp.seconds(),
+                pose_buffer_.earliestStamp().value_or(scan_stamp).seconds(),
+                pose_buffer_.latestStamp().value_or(scan_stamp).seconds(),
+                pose_buffer_.size());
+        }
+        T_dr_at_scan = T_dr_opt.value_or(T_anchor_dr_);
+
+        // last_lidar_odom_pose_ is always current: GICP result on success, or
+        // best estimate (last GICP + DR delta) on failure. Use it as the new anchor.
+        T_odom_anchor_ = last_lidar_odom_pose_;
+
+        // Re-express all buffered dead reckoning poses in the new anchor frame.
+        pose_buffer_.applyTransform(T_dr_at_scan.inverse());
+
+        // Chain the live DR pose into the new anchor frame rather than resetting to
+        // Identity: twists newer than the scan stamp have already been integrated
+        // into T_anchor_dr_, and zeroing it would silently drop that motion,
+        // leaving subsequent integration (and the poses it pushes into the buffer)
+        // offset from the re-expressed buffer entries by up to a scan period of
+        // travel on every re-anchor.
+        T_anchor_dr_               = T_dr_at_scan.inverse() * T_anchor_dr_;
+        T_anchor_dr_at_last_merge_ = Eigen::Isometry3d::Identity();
+        T_anchor_dr_at_last_odom_  = Eigen::Isometry3d::Identity();
+        last_lidar_odom_pose_      = T_odom_anchor_;
+        sigma_dr_                  = Info6d::Zero();
+        sigma_dr_gate_             = Info6d::Zero();
     }
-    const Eigen::Isometry3d T_dr_at_scan = T_dr_opt.value_or(T_anchor_dr_);
 
-    // last_lidar_odom_pose_ is always current: GICP result on success, or
-    // best estimate (last GICP + DR delta) on failure. Use it as the new anchor.
-    T_odom_anchor_ = last_lidar_odom_pose_;
-
-    // Re-express all buffered dead reckoning poses in the new dead reckoning anchor frame.
-    pose_buffer_.applyTransform(T_dr_at_scan.inverse());
-
-    // Chain the live DR pose into the new anchor frame rather than resetting to
-    // Identity: twists newer than the scan stamp have already been integrated
-    // into T_anchor_dr_, and zeroing it would silently drop that motion,
-    // leaving subsequent integration (and the poses it pushes into the buffer)
-    // offset from the re-expressed buffer entries by up to a scan period of
-    // travel on every re-anchor.
-    T_anchor_dr_                = T_dr_at_scan.inverse() * T_anchor_dr_;
-    T_anchor_dr_at_last_merge_  = Eigen::Isometry3d::Identity();
-    T_anchor_dr_at_last_odom_   = Eigen::Isometry3d::Identity();
-    last_lidar_odom_pose_       = T_odom_anchor_;
-    sigma_dr_                   = Info6d::Zero();
-    sigma_dr_gate_              = Info6d::Zero();
     has_lidar_odom_cov_         = false;
     last_lidar_odom_cov_anchor_ = Info6d::Zero();
     current_leaf_map_           = lidar_utils::makeVoxelMap(
@@ -1056,8 +1173,18 @@ void GicpSlamNode::createNewNode(
 
     HB_DEBUG(this, "Creating new node ...");
 
+    // Snapshot the dead-reckoning covariance before taking graph_mutex_ (dr_mutex_
+    // stays a leaf lock). Used as the odometry-edge covariance fallback when GICP
+    // failed throughout the anchor period; must be read before resetAnchor() (at
+    // the end of this function) zeroes sigma_dr_.
+    Info6d sigma_dr_snapshot;
+    {
+        std::lock_guard<std::mutex> dr_lock(dr_mutex_);
+        sigma_dr_snapshot = sigma_dr_;
+    }
+
     // Node-creation profiler: separate frame from the odom profiler (which was
-    // already finalized before this call in onPointCloud).
+    // already finalized before this call in processScan).
     profile::push();
 
     // Build source cloud and GICP map outside the lock (CPU-intensive).
@@ -1149,7 +1276,8 @@ void GicpSlamNode::createNewNode(
         if (!mode_3d_) {
             prev_node_lidar_odom_delta_ = lidar_utils::flatten2d(prev_node_lidar_odom_delta_);
         }
-        prev_node_lidar_odom_cov_   = has_lidar_odom_cov_ ? last_lidar_odom_cov_anchor_ : sigma_dr_;
+        prev_node_lidar_odom_cov_   =
+            has_lidar_odom_cov_ ? last_lidar_odom_cov_anchor_ : sigma_dr_snapshot;
         prev_node_lidar_odom_from_gicp_ = has_lidar_odom_cov_;
         has_prev_node_lidar_odom_   = true;
 

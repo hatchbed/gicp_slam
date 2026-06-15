@@ -80,7 +80,17 @@ private:
     // ROS callbacks
     // -------------------------------------------------------------------------
 
+    // Thin producer: stores the latest scan in pending_scan_ and returns so the
+    // executor thread is never blocked by heavy processing.
     void onPointCloud(const sensor_msgs::msg::PointCloud2::ConstSharedPtr& msg);
+
+    // Odometry worker loop: drains pending_scan_ (depth-1, keep-latest) and runs
+    // processScan on its own thread, so the executor stays free to integrate twists.
+    void odomThreadFunc();
+
+    // Heavy per-scan processing (GICP odometry, frame accumulation, node creation).
+    // Runs on the odom worker thread; was formerly the body of onPointCloud.
+    void processScan(const sensor_msgs::msg::PointCloud2::ConstSharedPtr& msg);
 
     // Body-frame twist with covariance. Integrates into T_dr_ and sigma_dr_.
     // A helper node is expected to fuse wheel odometry and IMU upstream.
@@ -397,22 +407,26 @@ private:
     int    consecutive_failures_ = 0;
     size_t odom_scan_count_     = 0;  // for odom profiler print interval
 
-    // --- Phase 0 instrumentation: pipeline health (single-threaded executor) ---
+    // --- Pipeline health instrumentation ---
     // Accumulated over a wall-clock window and reported by reportPipelineHealthIfDue().
-    // onTwist and onPointCloud run on the same thread today, so these need no locking.
+    // The worker-thread fields below are touched only by odomThreadFunc/processScan
+    // and need no lock. instr_twists_/instr_twist_gap_max_ are written by onTwist
+    // under dr_mutex_; instr_scan_drops_ is written by onPointCloud under odom_mutex_;
+    // the report reads/resets each under the corresponding lock.
     std::chrono::steady_clock::time_point instr_window_start_{};
-    double instr_busy_ns_       = 0.0;  // wall-clock ns inside onPointCloud this window
-    size_t instr_scans_         = 0;    // scans entered this window
+    double instr_busy_ns_       = 0.0;  // wall-clock ns inside processScan this window
+    size_t instr_scans_         = 0;    // scans processed this window
     double instr_lag_sum_       = 0.0;  // sum of scan-stamp - newest-twist lag [s]
     double instr_lag_max_       = 0.0;  // max lag this window [s]
     size_t instr_lookup_miss_   = 0;    // pose-buffer lookup misses this window
     size_t instr_odom_fail_     = 0;    // odom quality-gate failures this window
     size_t instr_anchor_reset_  = 0;    // failure-triggered re-anchors (drift seams)
+    size_t instr_scan_drops_    = 0;    // scans dropped at the input (keep-latest shed)
     size_t instr_twists_        = 0;    // twist msgs this window
     double instr_twist_gap_max_ = 0.0;  // max twist inter-arrival this window [s]
 
-    // Emit a periodic pipeline-health summary (duty cycle, buffer lag, twist/scan
-    // rates, failures) and reset the window. Called at the end of onPointCloud.
+    // Emit a periodic pipeline-health summary (worker duty cycle, buffer lag,
+    // twist/scan rates, drops, failures) and reset the window. Called by the worker.
     void reportPipelineHealthIfDue();
 
     // Best available lidar odom pose in odom frame. Updated by processLidarOdometry
@@ -434,10 +448,16 @@ private:
     bool     has_any_node_   = false;
 
     // Twist input state.
-    // NOTE: onTwist and onPointCloud share T_anchor_dr_, sigma_dr_, T_odom_anchor_,
-    // T_anchor_dr_at_last_merge_, and these fields without a mutex. This is safe only
-    // when callbacks run serially (single-threaded executor). Do not switch to a
-    // multi-threaded executor without adding appropriate locking.
+    // onTwist runs on the executor thread; the odometry worker (odomThreadFunc)
+    // processes scans on its own thread. Both touch the shared dead-reckoning state
+    // (last_twist_*, twist_initialized_, T_anchor_dr_, sigma_dr_, sigma_dr_gate_,
+    // pose_buffer_), so every access to it from either thread MUST hold dr_mutex_.
+    // dr_mutex_ is a leaf lock: never held across GICP/buildAnchorMap, and never
+    // held while acquiring graph_mutex_. Worker-private odom state (T_odom_anchor_,
+    // last_lidar_odom_pose_, current_leaf_map_, anchor_gicp_map_,
+    // consecutive_failures_, the *_at_last_* poses) is touched only by the worker
+    // and needs no lock.
+    std::mutex                dr_mutex_;
     geometry_msgs::msg::Twist last_twist_;
     rclcpp::Time              last_twist_stamp_;
     bool                      twist_initialized_ = false;
@@ -446,6 +466,20 @@ private:
     // ROS time.  Used for per-point deskewing.  All entries are re-expressed in
     // the new anchor frame whenever the anchor resets (applyTransform).
     hatchbed_common::transforms::PoseBuffer pose_buffer_;
+
+    // -------------------------------------------------------------------------
+    // Odometry worker thread
+    // -------------------------------------------------------------------------
+
+    // onPointCloud drops the newest scan here (depth-1, keep-latest) and returns;
+    // odomThreadFunc() consumes it and runs processScan(). Keep-latest means that
+    // under CPU pressure the worker always processes the freshest scan and sheds
+    // the backlog, rather than falling behind chewing through stale scans.
+    std::mutex                                    odom_mutex_;
+    std::condition_variable                       odom_cv_;
+    sensor_msgs::msg::PointCloud2::ConstSharedPtr pending_scan_;
+    std::atomic<bool>                             odom_running_{false};
+    std::thread                                   odom_thread_;
 
     // -------------------------------------------------------------------------
     // Loop closure background thread
