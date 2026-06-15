@@ -32,6 +32,7 @@
 #include <chrono>
 #include <cmath>
 #include <limits>
+#include <unordered_set>
 
 #include <opencv2/core.hpp>
 
@@ -1612,6 +1613,13 @@ void GicpSlamNode::initThreadFunc() {
     uint64_t          last_partial_seed_map  = 0;
     Eigen::Isometry3d last_partial_T         = Eigen::Isometry3d::Identity();
 
+    // Node-local source clouds, cached by node id and reused across hypotheses and
+    // queue items. Leaf maps are static after node creation, so a node's extracted
+    // cloud never changes; re-extracting it per (hypothesis, node) pass under
+    // graph_mutex_ was the dominant init-thread cost and a major source of lock
+    // contention with the scan worker. Init-thread-private: no lock needed.
+    std::unordered_map<uint64_t, small_gicp::PointCloud::Ptr> cloud_cache;
+
     while (true) {
         uint64_t live_id;
         small_gicp::PointCloud::Ptr live_cloud;
@@ -1788,6 +1796,32 @@ void GicpSlamNode::initThreadFunc() {
             }
         }
 
+        // Refresh the node-local cloud cache for the current live set: extract any
+        // missing node's cloud once (snapshot the leaf_map under the lock, extract
+        // outside it), and evict caches for nodes no longer live.
+        const std::unordered_set<uint64_t> live_set(
+            current_live_ids.begin(), current_live_ids.end());
+        for (auto it = cloud_cache.begin(); it != cloud_cache.end();) {
+            if (live_set.count(it->first)) {
+                ++it;
+            } else {
+                it = cloud_cache.erase(it);
+            }
+        }
+        for (uint64_t k_id : current_live_ids) {
+            if (cloud_cache.count(k_id)) {
+                continue;
+            }
+            VoxelMap::Ptr leaf;
+            {
+                std::lock_guard<std::mutex> lock(graph_mutex_);
+                if (!graph_->hasNode(k_id)) continue;
+                leaf = graph_->getNode(k_id).leaf_map;
+            }
+            if (!leaf) continue;
+            cloud_cache[k_id] = lidar_utils::extractSourceCloud(*leaf, 1, num_threads_);
+        }
+
         // 7. Re-score all hypotheses using all live nodes
         for (auto& hyp : hypotheses_) {
             // The seed pair contributes an automatic positive vote: its GICP
@@ -1805,16 +1839,17 @@ void GicpSlamNode::initThreadFunc() {
                 if (k_id == hyp.seed_live_id) {
                     continue;
                 }
+                const auto cache_it = cloud_cache.find(k_id);
+                if (cache_it == cloud_cache.end() || !cache_it->second) {
+                    continue;
+                }
+                const small_gicp::PointCloud::Ptr& cloud_k = cache_it->second;
+
                 Eigen::Isometry3d T_live_k;
-                small_gicp::PointCloud::Ptr cloud_k;
                 {
                     std::lock_guard<std::mutex> lock(graph_mutex_);
                     if (!graph_->hasNode(k_id)) continue;
                     T_live_k = lidar_utils::poseToIsometry(*graph_->getNode(k_id).pose);
-                    // Extract cloud (in a real implementation you might cache these in the thread
-                    // to avoid re-extracting)
-                    cloud_k = lidar_utils::extractSourceCloud(*graph_->getNode(k_id).leaf_map, 1,
-                                                              num_threads_);
                 }
 
                 Eigen::Isometry3d T_map_live_k = hyp.T_map_live_subgraph * T_live_k;
