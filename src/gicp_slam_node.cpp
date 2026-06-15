@@ -262,15 +262,21 @@ void GicpSlamNode::onInit() {
     params_->param(&init_contradiction_penalty_, "init_contradiction_penalty", 2.0,
                    "Weight of contradicting live nodes in the hypothesis scoring formula")
                    .min(0.0).max(10.0).dynamic().declare();
-    params_->param(&init_partial_threshold_, "init_partial_threshold", 0.3,
-                   "Aggregate score to enter PARTIAL initialization state")
-                   .min(0.0).max(1.0).dynamic().declare();
-    params_->param(&init_accept_threshold_, "init_accept_threshold", 0.6,
-                   "Aggregate score to attempt FOUND initialization transition")
-                   .min(0.0).max(1.0).dynamic().declare();
-    params_->param(&init_gap_threshold_, "init_gap_threshold", 0.2,
-                   "Min score gap between best and second-best hypothesis for FOUND")
-                   .min(0.0).max(1.0).dynamic().declare();
+    params_->param(&init_partial_threshold_, "init_partial_threshold", 1.0,
+                   "Aggregate support score to enter PARTIAL, in live-node vote units "
+                   "(supporters - penalty*contradictors). The seed's automatic vote scores 1.0, "
+                   "so the default admits a clean single-node match")
+                   .min(0.0).max(100.0).dynamic().declare();
+    params_->param(&init_accept_threshold_, "init_accept_threshold", 2.0,
+                   "Aggregate support score to attempt FOUND, in live-node vote units. The "
+                   "default requires the seed plus at least one corroborating node and no "
+                   "contradictors")
+                   .min(0.0).max(100.0).dynamic().declare();
+    params_->param(&init_gap_threshold_, "init_gap_threshold", 1.0,
+                   "Min support-score gap between best and second-best hypothesis for FOUND, in "
+                   "live-node vote units. >= 1.0 requires the winner to have at least one more net "
+                   "supporter than any rival, so corroboration breaks ties")
+                   .min(0.0).max(100.0).dynamic().declare();
 
     // Calculate the exact D^2 threshold using the inverse CDF
     int dof = mode_3d_ ? 6 : 3;
@@ -1555,12 +1561,12 @@ void GicpSlamNode::initThreadFunc() {
             // The seed pair contributes an automatic positive vote: its GICP
             // registration already passed the inlier gate when the hypothesis
             // was created, so re-checking its own overlap would be redundant
-            // self-confirmation. A seed-only hypothesis therefore scores 1.0,
-            // enough for PARTIAL; FOUND additionally requires at least one
-            // supporter beyond the seed (checked at the transition below).
+            // self-confirmation. A seed-only hypothesis therefore scores 1.0
+            // (one supporter, no contradictors), enough for PARTIAL; FOUND
+            // additionally requires at least one corroborating supporter so the
+            // score clears init_accept_threshold_ and opens a gap over rivals.
             hyp.supporters = 1;
             hyp.contradictors = 0;
-            int evaluated = 1;
 
             for (uint64_t k_id : current_live_ids) {
                 if (k_id == hyp.seed_live_id) {
@@ -1604,7 +1610,6 @@ void GicpSlamNode::initThreadFunc() {
                 }
 
                 if (min_dist <= lc_search_radius_ && nearest_gicp_map) {
-                    evaluated++;
                     // Transform live node k into the local frame of map node m
                     Eigen::Isometry3d T_m_k = T_map_m.inverse() * T_map_live_k;
                     size_t overlap_inliers = lidar_utils::countOverlapInliers(
@@ -1620,14 +1625,33 @@ void GicpSlamNode::initThreadFunc() {
                 }
             }
 
-            // evaluated >= 1 always (seed auto-vote).
+            // Additive support score in live-node vote units, NOT normalized by
+            // the number of evaluated nodes. Corroboration must raise the score so
+            // a fully-supported correct hypothesis becomes decisively better than a
+            // spurious seed-only one. Normalizing by the evaluated count would cap
+            // every contradiction-free hypothesis at 1.0 (a seed-only match in
+            // unmapped territory ties a corroborated correct match), collapsing the
+            // FOUND gap and stranding the system in PARTIAL.
             hyp.aggregate_score = static_cast<float>(
-                hyp.supporters - init_contradiction_penalty_ * hyp.contradictors) / evaluated;
+                hyp.supporters - init_contradiction_penalty_ * hyp.contradictors);
         }
 
         // 8. Select Best and Transition
+        // Lexicographic ordering: aggregate score, then raw supporter count, then
+        // seed GICP inlier percent. The tiebreakers keep the PARTIAL anchor and the
+        // FOUND seed stable when two hypotheses score equally (e.g. genuine
+        // perceptual aliasing), so the speculative map->odom TF does not flip
+        // between equally-scored placements on successive re-scores. Exact float
+        // comparison preserves a valid strict-weak ordering for std::sort.
         std::sort(hypotheses_.begin(), hypotheses_.end(), [](const auto& a, const auto& b) {
-            return a.aggregate_score > b.aggregate_score; });
+            if (a.aggregate_score != b.aggregate_score) {
+                return a.aggregate_score > b.aggregate_score;
+            }
+            if (a.supporters != b.supporters) {
+                return a.supporters > b.supporters;
+            }
+            return a.seed_inlier_percent > b.seed_inlier_percent;
+        });
 
         if (!hypotheses_.empty()) {
             const auto& best_hyp = hypotheses_[0];

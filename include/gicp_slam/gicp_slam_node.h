@@ -293,9 +293,9 @@ private:
     double init_merge_rot_threshold_   = 0.2;   // [rad] max rotation diff to merge hypotheses
     double init_min_inlier_percent_    = 80.0;  // min inlier percent for positive overlap vote
     double init_contradiction_penalty_ = 2.0;   // weight applied to contradicting live nodes
-    double init_partial_threshold_     = 0.3;   // aggregate score to enter PARTIAL state
-    double init_accept_threshold_      = 0.6;   // aggregate score to attempt FOUND transition
-    double init_gap_threshold_         = 0.2;   // min score gap between best and second-best
+    double init_partial_threshold_     = 1.0;   // support score (vote units) to enter PARTIAL
+    double init_accept_threshold_      = 2.0;   // support score (vote units) to attempt FOUND
+    double init_gap_threshold_         = 1.0;   // min support-score gap best vs second (vote units)
 
     // -------------------------------------------------------------------------
     // State
