@@ -1395,6 +1395,7 @@ void GicpSlamNode::initThreadFunc() {
     while (true) {
         uint64_t live_id;
         small_gicp::PointCloud::Ptr live_cloud;
+        size_t   queue_depth_after_pop = 0;
 
         // 1. Wait for a new live node
         {
@@ -1405,6 +1406,17 @@ void GicpSlamNode::initThreadFunc() {
             live_id = init_queue_.front().first;
             live_cloud = std::move(init_queue_.front().second);
             init_queue_.pop();
+            queue_depth_after_pop = init_queue_.size();
+        }
+
+        // Wall-clock timing of the per-node init work. If processing one node takes
+        // longer than the node-creation interval, the init thread falls behind: it
+        // re-scores a stale snapshot while the robot drives on (the "not keeping up"
+        // failure mode). A growing queue_depth_after_pop confirms the backlog.
+        const auto t_item_start = std::chrono::steady_clock::now();
+        if (queue_depth_after_pop > 0) {
+            HB_WARN(this, "Init thread behind: {} node(s) queued behind node {}.",
+                    queue_depth_after_pop, live_id);
         }
 
         // 2. Build query BEV from the live node cloud and run multi-angle NCC.
@@ -1567,6 +1579,7 @@ void GicpSlamNode::initThreadFunc() {
             // score clears init_accept_threshold_ and opens a gap over rivals.
             hyp.supporters = 1;
             hyp.contradictors = 0;
+            int neutral = 0;  // non-seed nodes with no map node in range (no vote)
 
             for (uint64_t k_id : current_live_ids) {
                 if (k_id == hyp.seed_live_id) {
@@ -1617,11 +1630,28 @@ void GicpSlamNode::initThreadFunc() {
                     double overlap_inlier_percent =
                         100.0 * static_cast<double>(overlap_inliers) /
                         static_cast<double>(cloud_k->size());
-                    if (overlap_inlier_percent >= init_min_inlier_percent_) {
+                    const bool is_support =
+                        overlap_inlier_percent >= init_min_inlier_percent_;
+                    if (is_support) {
                         hyp.supporters++;
                     } else {
                         hyp.contradictors++;
                     }
+                    // Per-node overlap is the key convergence signal: if correctly
+                    // matched sequential nodes land just below init_min_inlier_percent_,
+                    // the overlap gate (or this metric vs the GICP inlier_percent that
+                    // admitted the seed) is what is blocking FOUND.
+                    HB_DEBUG(this, "    rescore hyp({}->{}) node {}: map {} dist {:.2f}m "
+                             "overlap {:.1f}% [thresh {:.1f}%] -> {}",
+                             hyp.seed_live_id, hyp.seed_map_id, k_id, nearest_map_id,
+                             min_dist, overlap_inlier_percent, init_min_inlier_percent_,
+                             is_support ? "SUPPORT" : "CONTRADICT");
+                } else {
+                    neutral++;
+                    HB_DEBUG(this, "    rescore hyp({}->{}) node {}: no map node within "
+                             "{:.1f}m (nearest {:.2f}m) -> neutral",
+                             hyp.seed_live_id, hyp.seed_map_id, k_id,
+                             lc_search_radius_, min_dist);
                 }
             }
 
@@ -1634,6 +1664,11 @@ void GicpSlamNode::initThreadFunc() {
             // FOUND gap and stranding the system in PARTIAL.
             hyp.aggregate_score = static_cast<float>(
                 hyp.supporters - init_contradiction_penalty_ * hyp.contradictors);
+
+            HB_DEBUG(this, "  hyp({}->{}) score {:.2f}: supporters {} contradictors {} "
+                     "neutral {} (of {} live nodes)",
+                     hyp.seed_live_id, hyp.seed_map_id, hyp.aggregate_score,
+                     hyp.supporters, hyp.contradictors, neutral, current_live_ids.size());
         }
 
         // 8. Select Best and Transition
@@ -1694,9 +1729,26 @@ void GicpSlamNode::initThreadFunc() {
                 // match: at least one other live node must support the
                 // hypothesis. A single-node match can only reach PARTIAL.
                 const bool corroborated = best_hyp.supporters >= 2;
+                const bool meets_accept = score_best >= init_accept_threshold_;
+                const bool meets_gap    = gap >= init_gap_threshold_;
 
-                if (seed_is_true_node && corroborated &&
-                    score_best >= init_accept_threshold_ && gap >= init_gap_threshold_) {
+                // Diagnostic: report exactly which FOUND precondition is unmet each
+                // cycle. This pinpoints whether the system is held in PARTIAL by lack
+                // of corroboration (supporters < 2), score, gap, or a provisional seed.
+                if (!(seed_is_true_node && corroborated && meets_accept && meets_gap)) {
+                    HB_INFO_THROTTLE(this, get_clock(), 3000,
+                        "FOUND blocked: best {}->{} score {:.2f} (supporters {}, "
+                        "contradictors {}) gap {:.2f}; gates true_node={} "
+                        "corroborated(>=2)={} accept(>={:.1f})={} gap(>={:.1f})={} "
+                        "[{} hypotheses, {} live nodes]",
+                        best_hyp.seed_live_id, best_hyp.seed_map_id, score_best,
+                        best_hyp.supporters, best_hyp.contradictors, gap,
+                        seed_is_true_node, corroborated, init_accept_threshold_,
+                        meets_accept, init_gap_threshold_, meets_gap,
+                        hypotheses_.size(), current_live_ids.size());
+                }
+
+                if (seed_is_true_node && corroborated && meets_accept && meets_gap) {
                     // FOUND Transition
                     found = true;
                     init_state_ = InitState::FOUND;
@@ -1836,6 +1888,14 @@ void GicpSlamNode::initThreadFunc() {
                 lc_cv_.notify_one();
             }
         }
+
+        // Per-node init timing. Compare against the node-creation interval: if
+        // item_ms regularly exceeds it (or queue_depth_after_pop stays > 0), the
+        // init thread cannot keep up and is always evaluating a stale snapshot.
+        const double item_ms = std::chrono::duration<double, std::milli>(
+            std::chrono::steady_clock::now() - t_item_start).count();
+        HB_INFO(this, "Init node {} done in {:.0f} ms (queue depth {}, {} hypotheses).",
+                live_id, item_ms, queue_depth_after_pop, hypotheses_.size());
     }
 }
 
