@@ -32,6 +32,8 @@
 #include <chrono>
 #include <cmath>
 #include <limits>
+#include <pthread.h>
+#include <sched.h>
 #include <unordered_set>
 
 #include <opencv2/core.hpp>
@@ -106,6 +108,11 @@ void GicpSlamNode::onInit() {
     params_->param(&num_threads_, "num_threads", 4,
                    "Threads for GICP preprocessing and registration")
                    .min(1).max(16).declare();
+    params_->param(&pose_buffer_max_age_, "pose_buffer_max_age", 30.0,
+                   "Seconds of dead-reckoning history retained in the pose buffer. "
+                   "A larger window prevents aged-out trigger scans from injecting "
+                   "anchor-reset jumps under CPU load.")
+                   .min(1.0).max(300.0).declare();
 
     params_->param(&odom_anchor_cell_size_, "odom_anchor_cell_size", 0.3,
                    "GaussianVoxelMap cell size for odom registration [m]")
@@ -279,6 +286,9 @@ void GicpSlamNode::onInit() {
                    "supporter than any rival, so corroboration breaks ties")
                    .min(0.0).max(100.0).dynamic().declare();
 
+    // Re-initialize the pose buffer with the configured window size.
+    pose_buffer_ = hatchbed_common::transforms::PoseBuffer(pose_buffer_max_age_);
+
     // Calculate the exact D^2 threshold using the inverse CDF
     int dof = mode_3d_ ? 6 : 3;
     boost::math::chi_squared chi_dist(dof);
@@ -370,6 +380,18 @@ void GicpSlamNode::onInit() {
 
     lc_running_ = true;
     lc_thread_  = std::thread(&GicpSlamNode::lcThreadFunc, this);
+
+    // LC closures are not time-critical; demote to SCHED_IDLE so the odom worker
+    // and executor take priority on contested cores.  Privilege-free (lowering own
+    // priority never requires elevated privileges).  Warn and continue on failure.
+    {
+        struct sched_param sp = {};
+        sp.sched_priority = 0;
+        const int rc = pthread_setschedparam(lc_thread_.native_handle(), SCHED_IDLE, &sp);
+        if (rc != 0) {
+            HB_WARN(this, "Could not set LC thread to SCHED_IDLE (rc={}); continuing.", rc);
+        }
+    }
 
     if (loaded_graph) {
         init_state_ = InitState::STARTUP;
@@ -860,25 +882,40 @@ bool GicpSlamNode::processLidarOdometry(
 
     // Look up the dead-reckoning pose at the scan capture time, and snapshot the
     // gate covariance, under dr_mutex_ (pose_buffer_/T_anchor_dr_/sigma_dr_gate_ are
-    // written concurrently by onTwist). Falls back to the most recently integrated
-    // T_anchor_dr_ if the buffer doesn't cover the stamp (e.g. scan arrived before
-    // the next twist message). The lock is released before GICP runs.
+    // written concurrently by onTwist). Distinguishes two miss cases:
+    //   - scan newer than buffer: twist not yet integrated; latest T_anchor_dr_ is closest.
+    //   - scan older than buffer: trigger scan aged out under worker load; use the oldest
+    //     surviving DR pose as a temporally closer proxy than the latest.
+    // The lock is released before GICP runs.
     Eigen::Isometry3d T_dr_at_scan;
     Info6d            sigma_dr_gate_snap;
     {
         std::lock_guard<std::mutex> dr_lock(dr_mutex_);
         const auto T_dr_opt = pose_buffer_.lookup(stamp);
-        if (!T_dr_opt) {
-            ++instr_lookup_miss_;  // twist pipeline did not cover this scan
-            HB_WARN_THROTTLE(this, get_clock(), 5000,
-                "Pose buffer does not cover scan stamp {:.3f}s; buffer [{:.3f}, {:.3f}]s "
-                "({} entries); lidar odometry will use latest DR pose.",
-                stamp.seconds(),
-                pose_buffer_.earliestStamp().value_or(stamp).seconds(),
-                pose_buffer_.latestStamp().value_or(stamp).seconds(),
-                pose_buffer_.size());
+        if (T_dr_opt) {
+            T_dr_at_scan = *T_dr_opt;
+        } else {
+            ++instr_lookup_miss_;
+            const auto earliest = pose_buffer_.earliestStamp();
+            if (earliest && stamp < *earliest) {
+                HB_WARN_THROTTLE(this, get_clock(), 5000,
+                    "Scan stamp {:.3f}s aged out of pose buffer [{:.3f}, {:.3f}]s "
+                    "({} entries); using earliest DR pose as initial-guess proxy.",
+                    stamp.seconds(), earliest->seconds(),
+                    pose_buffer_.latestStamp().value_or(stamp).seconds(),
+                    pose_buffer_.size());
+                T_dr_at_scan = pose_buffer_.lookup(*earliest).value_or(T_anchor_dr_);
+            } else {
+                HB_WARN_THROTTLE(this, get_clock(), 5000,
+                    "Pose buffer does not cover scan stamp {:.3f}s; buffer [{:.3f}, {:.3f}]s "
+                    "({} entries); lidar odometry will use latest DR pose.",
+                    stamp.seconds(),
+                    pose_buffer_.earliestStamp().value_or(stamp).seconds(),
+                    pose_buffer_.latestStamp().value_or(stamp).seconds(),
+                    pose_buffer_.size());
+                T_dr_at_scan = T_anchor_dr_;
+            }
         }
-        T_dr_at_scan       = T_dr_opt.value_or(T_anchor_dr_);
         sigma_dr_gate_snap = sigma_dr_gate_;
     }
 
@@ -1092,21 +1129,38 @@ void GicpSlamNode::resetAnchor(
 {
     // Re-express the DR state in the new anchor frame under dr_mutex_, since
     // pose_buffer_/T_anchor_dr_/sigma_dr_* are written concurrently by onTwist.
+    // Distinguishes two miss cases:
+    //   - scan newer than buffer: twist not yet integrated; T_anchor_dr_ is closest.
+    //   - scan older than buffer: trigger scan aged out under worker load; use the
+    //     oldest surviving DR pose to avoid a full-window jump in the anchor origin.
     // The lock is released before the (heavy) buildAnchorMap below.
     Eigen::Isometry3d T_dr_at_scan;
     {
         std::lock_guard<std::mutex> dr_lock(dr_mutex_);
         const auto T_dr_opt = pose_buffer_.lookup(scan_stamp);
-        if (!T_dr_opt) {
-            HB_WARN_THROTTLE(this, get_clock(), 5000,
-                "Pose buffer does not cover scan stamp {:.3f}s; buffer [{:.3f}, {:.3f}]s "
-                "({} entries); anchor reset will use latest DR pose.",
-                scan_stamp.seconds(),
-                pose_buffer_.earliestStamp().value_or(scan_stamp).seconds(),
-                pose_buffer_.latestStamp().value_or(scan_stamp).seconds(),
-                pose_buffer_.size());
+        if (T_dr_opt) {
+            T_dr_at_scan = *T_dr_opt;
+        } else {
+            const auto earliest = pose_buffer_.earliestStamp();
+            if (earliest && scan_stamp < *earliest) {
+                HB_WARN_THROTTLE(this, get_clock(), 5000,
+                    "Scan stamp {:.3f}s aged out of pose buffer [{:.3f}, {:.3f}]s "
+                    "({} entries); anchor reset will use earliest DR pose as proxy.",
+                    scan_stamp.seconds(), earliest->seconds(),
+                    pose_buffer_.latestStamp().value_or(scan_stamp).seconds(),
+                    pose_buffer_.size());
+                T_dr_at_scan = pose_buffer_.lookup(*earliest).value_or(T_anchor_dr_);
+            } else {
+                HB_WARN_THROTTLE(this, get_clock(), 5000,
+                    "Pose buffer does not cover scan stamp {:.3f}s; buffer [{:.3f}, {:.3f}]s "
+                    "({} entries); anchor reset will use latest DR pose.",
+                    scan_stamp.seconds(),
+                    pose_buffer_.earliestStamp().value_or(scan_stamp).seconds(),
+                    pose_buffer_.latestStamp().value_or(scan_stamp).seconds(),
+                    pose_buffer_.size());
+                T_dr_at_scan = T_anchor_dr_;
+            }
         }
-        T_dr_at_scan = T_dr_opt.value_or(T_anchor_dr_);
 
         // last_lidar_odom_pose_ is always current: GICP result on success, or
         // best estimate (last GICP + DR delta) on failure. Use it as the new anchor.
@@ -1467,6 +1521,7 @@ void GicpSlamNode::lcThreadFunc() {
         }
 
         do_publish_heavy = publish_heavy_pending_.exchange(false);
+        bool any_edge_added = false;
 
         // Run GICP registrations without the graph lock (the expensive part).
         // Multi-resolution strategy: coarse stage refines the initial guess, then
@@ -1508,7 +1563,9 @@ void GicpSlamNode::lcThreadFunc() {
             auto result = lidar_utils::registerClouds(
                 *snap.gicp_map, *source, fine_init_T, fine_setting, min_inlier_percent);
 
-            // Write result back under the graph lock.
+            // Add the edge (or record the attempt) under the graph lock.
+            // optimize() is batched after the loop to avoid holding graph_mutex_
+            // for 4-7 serial Ceres calls when a node matches multiple candidates.
             profile_scope("graph_update");
             std::lock_guard<std::mutex> lock(graph_mutex_);
             if (!graph_->hasNode(new_id) || !graph_->hasNode(snap.id)) {
@@ -1531,15 +1588,23 @@ void GicpSlamNode::lcThreadFunc() {
                     information = lidar_utils::embedXYYawInfo(cov_3.inverse().eval());
                 }
                 graph_->addLoopClosureEdge(new_id, snap.id, delta, information);
-                HB_INFO(this, "Loop closure: node {} -> {} (inliers %: {:.2f} )", new_id, snap.id,
+                HB_INFO(this, "Loop closure: node {} -> {} (inliers %: {:.2f})", new_id, snap.id,
                         result->inlier_percent);
-                graph_->optimize(ceres_max_iter);
-                updateMapOdomTf();
-                publishGraphMarkers(now());
+                any_edge_added  = true;
                 do_publish_heavy = true;
             } else {
                 graph_->recordLoopClosureAttempt(new_id, snap.id, snap.init_T);
             }
+        }
+
+        // One optimize() for the whole candidate batch — cuts 4-7 serial locked
+        // Ceres calls (one per LC edge) down to one.
+        if (any_edge_added) {
+            profile_scope("graph_optimize");
+            std::lock_guard<std::mutex> lock(graph_mutex_);
+            graph_->optimize(ceres_max_iter);
+            updateMapOdomTf();
+            publishGraphMarkers(now());
         }
 
         if (do_publish_heavy) {

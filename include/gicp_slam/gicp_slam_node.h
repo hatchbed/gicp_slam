@@ -465,7 +465,9 @@ private:
     // Pose buffer: dead-reckoning poses in the current anchor frame, keyed by
     // ROS time.  Used for per-point deskewing.  All entries are re-expressed in
     // the new anchor frame whenever the anchor resets (applyTransform).
-    hatchbed_common::transforms::PoseBuffer pose_buffer_;
+    // Window size is configured via pose_buffer_max_age (default 30 s) in onInit().
+    double                                   pose_buffer_max_age_ = 30.0;
+    hatchbed_common::transforms::PoseBuffer  pose_buffer_;
 
     // -------------------------------------------------------------------------
     // Odometry worker thread
