@@ -29,8 +29,11 @@
 #include <gicp_slam/bev_image.h>
 
 #include <algorithm>
+#include <chrono>
 #include <cmath>
+#include <cstdio>
 #include <limits>
+#include <string>
 
 #include <Eigen/Geometry>
 #include <opencv2/imgproc.hpp>
@@ -259,154 +262,151 @@ void evaluateBevLocalization(
     const std::vector<const MapNode*>& loaded_nodes,
     const BevImage& aggregate_bev,
     const BevParams& params,
+    int top_m,
     int num_threads)
 {
     if (loaded_nodes.empty() || aggregate_bev.image.empty()) {
         return;
     }
 
-    const int n_offsets = std::max(1, static_cast<int>(params.rotation_step));
-    HB_INFO("bev_eval",
-            "Starting BEV localization self-evaluation over {} loaded nodes; "
-            "testing sub-step offsets {{0..{}}} deg (rotation_step={:.1f} deg).",
-            loaded_nodes.size(), n_offsets - 1, params.rotation_step);
+    const double correct_pos_thresh = 1.0;  // [m]
 
-    // Per-offset accumulators: [offset_deg] -> {pos_err_sum, rot_err_deg_sum, ncc_sum,
-    //                                           distinct_sum, top1_correct, total}
-    struct Acc { double pos_err = 0; double rot_err = 0; double ncc = 0;
-                 double distinct = 0; int correct = 0; int total = 0; };
+    // Extract node clouds and ground-truth poses once; both sweep phases reuse them.
+    struct NodeData {
+        uint64_t                    id;
+        double                      true_x;
+        double                      true_y;
+        double                      true_yaw;
+        small_gicp::PointCloud::Ptr cloud;
+    };
+    std::vector<NodeData> nodes;
+    nodes.reserve(loaded_nodes.size());
+    for (const auto* node : loaded_nodes) {
+        if (!node->leaf_map) continue;
+        auto cloud = lidar_utils::extractSourceCloud(*node->leaf_map, 1, num_threads);
+        if (!cloud || cloud->empty()) continue;
+        const Eigen::Isometry3d T = lidar_utils::poseToIsometry(*node->pose);
+        nodes.push_back({node->id,
+                         T.translation().x(), T.translation().y(),
+                         std::atan2(T.linear()(1, 0), T.linear()(0, 0)),
+                         std::move(cloud)});
+    }
+
+    if (nodes.empty()) {
+        HB_WARN("bev_eval", "No usable loaded nodes for BEV self-evaluation.");
+        return;
+    }
+
+    const int n_nodes   = static_cast<int>(nodes.size());
+    const int n_offsets = std::max(1, static_cast<int>(params.rotation_step));
+
+    // -------------------------------------------------------------------------
+    // Phase 1: within-step offset sweep at configured parameters.
+    // Tests top-1 accuracy as within-step yaw quantization error varies from
+    // 0 to (rotation_step - 1) degrees.
+    // -------------------------------------------------------------------------
+    HB_INFO("bev_eval",
+            "Phase 1: within-step offset sweep ({} nodes, rotation_step={:.1f} deg, "
+            "offsets 0..{} deg).",
+            n_nodes, params.rotation_step, n_offsets - 1);
+
+    struct Acc {
+        double pos_err = 0; double rot_err = 0; double ncc = 0;
+        double distinct = 0; int correct = 0; int total = 0;
+    };
     std::vector<Acc> accs(static_cast<size_t>(n_offsets));
 
-    const double correct_pos_thresh = 1.0;  // [m] position within this = correct
+    for (int ni = 0; ni < n_nodes; ++ni) {
+        const NodeData& nd = nodes[static_cast<size_t>(ni)];
+        HB_INFO("bev_eval", "[{}/{}] node {} ...", ni + 1, n_nodes, nd.id);
 
-    const int n_nodes = static_cast<int>(loaded_nodes.size());
-    int node_idx = 0;
-    for (const auto* node : loaded_nodes) {
-        ++node_idx;
-        HB_INFO("bev_eval", "[{}/{}] node {} ...", node_idx, n_nodes, node->id);
-
-        if (!node->leaf_map) {
-            HB_INFO("bev_eval", "[{}/{}] node {}: no cloud, skipping.",
-                    node_idx, n_nodes, node->id);
-            continue;
-        }
-
-        auto cloud = lidar_utils::extractSourceCloud(*node->leaf_map, 1, num_threads);
-        if (!cloud || cloud->empty()) {
-            HB_INFO("bev_eval", "[{}/{}] node {}: empty cloud, skipping.",
-                    node_idx, n_nodes, node->id);
-            continue;
-        }
-
-        const Eigen::Isometry3d T_map_node = lidar_utils::poseToIsometry(*node->pose);
-        const double node_x   = T_map_node.translation().x();
-        const double node_y   = T_map_node.translation().y();
-        // Yaw of node-local frame in map frame.
-        const double node_yaw = std::atan2(T_map_node.linear()(1, 0),
-                                           T_map_node.linear()(0, 0));
-
-        // Per-node results collected before printing.
         struct OffsetResult {
             double pos_err = 0; double rot_err = 0; double ncc = 0;
             double distinct = 0; bool correct = false; bool empty = true;
         };
-        std::vector<OffsetResult> node_results(static_cast<size_t>(n_offsets));
+        std::vector<OffsetResult> nr(static_cast<size_t>(n_offsets));
 
-        // For hotspot analysis: capture the NCC heatmap at offset=0.
         cv::Mat hotspot_heatmap;
         float   hotspot_peak = 0.0f;
 
         for (int d = 0; d < n_offsets; ++d) {
             const double delta_rad = d * M_PI / 180.0;
-            const double gt_theta  = node_yaw + delta_rad;
-
-            auto rotated = rotateCloudZ(*cloud, -delta_rad);
-            cv::Mat query_img = buildQueryBevImage(*rotated, params);
+            const double gt_theta  = nd.true_yaw + delta_rad;
+            auto rotated   = rotateCloudZ(*nd.cloud, -delta_rad);
+            cv::Mat qimg   = buildQueryBevImage(*rotated, params);
 
             std::vector<BevMatchResult> matches;
             if (d == 0) {
-                auto dbg = matchBevTemplatesDebug(aggregate_bev, query_img, params);
-                matches = std::move(dbg.matches);
+                auto dbg        = matchBevTemplatesDebug(aggregate_bev, qimg, params);
+                matches         = std::move(dbg.matches);
                 hotspot_heatmap = std::move(dbg.best_ncc_heatmap);
-                hotspot_peak = matches.empty() ? 0.0f : matches[0].score;
+                hotspot_peak    = matches.empty() ? 0.0f : matches[0].score;
             } else {
-                matches = matchBevTemplates(aggregate_bev, query_img, params);
+                matches = matchBevTemplates(aggregate_bev, qimg, params);
             }
 
             Acc& acc = accs[static_cast<size_t>(d)];
-            OffsetResult& nr = node_results[static_cast<size_t>(d)];
             acc.total++;
-
             if (matches.empty()) continue;
 
-            const auto& top = matches[0];
-            const double pos_err = std::hypot(static_cast<double>(top.x) - node_x,
-                                              static_cast<double>(top.y) - node_y);
+            const auto&  top     = matches[0];
+            const double pos_err = std::hypot(
+                static_cast<double>(top.x) - nd.true_x,
+                static_cast<double>(top.y) - nd.true_y);
             double rot_diff = static_cast<double>(top.theta) - gt_theta;
             while (rot_diff >  M_PI) rot_diff -= 2.0 * M_PI;
             while (rot_diff < -M_PI) rot_diff += 2.0 * M_PI;
             const double rot_err_deg = std::abs(rot_diff) * 180.0 / M_PI;
-            const float  distinct = matches.size() > 1
-                                    ? top.score - matches[1].score : top.score;
+            const float  distinct    = matches.size() > 1
+                                       ? top.score - matches[1].score : top.score;
 
-            nr.pos_err  = pos_err;
-            nr.rot_err  = rot_err_deg;
-            nr.ncc      = static_cast<double>(top.score);
-            nr.distinct = static_cast<double>(distinct);
-            nr.correct  = pos_err < correct_pos_thresh;
-            nr.empty    = false;
+            OffsetResult& r = nr[static_cast<size_t>(d)];
+            r = {pos_err, rot_err_deg, static_cast<double>(top.score),
+                 static_cast<double>(distinct), pos_err < correct_pos_thresh, false};
 
             acc.pos_err  += pos_err;
             acc.rot_err  += rot_err_deg;
             acc.ncc      += static_cast<double>(top.score);
             acc.distinct += static_cast<double>(distinct);
-            if (nr.correct) acc.correct++;
+            if (r.correct) acc.correct++;
         }
 
-        // Per-node offset table.
         for (int d = 0; d < n_offsets; ++d) {
-            const OffsetResult& nr = node_results[static_cast<size_t>(d)];
-            if (nr.empty) {
+            const OffsetResult& r = nr[static_cast<size_t>(d)];
+            if (r.empty) {
                 HB_INFO("bev_eval", "  offset {:2d} deg: no match", d);
             } else {
                 HB_INFO("bev_eval",
                         "  offset {:2d} deg: pos={:.2f}m  rot={:.1f}deg  "
                         "ncc={:.3f}  distinct={:.3f}  {}",
-                        d, nr.pos_err, nr.rot_err, nr.ncc, nr.distinct,
-                        nr.correct ? "ok" : "MISS");
+                        d, r.pos_err, r.rot_err, r.ncc, r.distinct,
+                        r.correct ? "ok" : "MISS");
             }
         }
 
         // Hotspot analysis from the offset=0 NCC heatmap.
-        // Metric: gap between the first (global) peak and the best competing peak
-        // found after masking a 2m-radius exclusion zone around the first peak.
-        // This measures whether there is a distinct second-best spatial hypothesis.
         if (!hotspot_heatmap.empty() && hotspot_peak > 0.0f) {
-            // Count pixels within 10% of the peak (blob size indicator).
             cv::Mat blob_mask;
             cv::threshold(hotspot_heatmap, blob_mask,
                           static_cast<double>(hotspot_peak) * 0.90, 1.0,
                           cv::THRESH_BINARY);
             const int hot_px = cv::countNonZero(blob_mask);
 
-            // Find the first peak location, then blank a 2m exclusion radius.
-            double first_val;
+            double    first_val;
             cv::Point first_loc;
             cv::minMaxLoc(hotspot_heatmap, nullptr, &first_val, nullptr, &first_loc);
 
             const int excl_r = static_cast<int>(std::ceil(2.0 / params.resolution));
-            cv::Mat masked = hotspot_heatmap.clone();
+            cv::Mat   masked = hotspot_heatmap.clone();
             cv::circle(masked, first_loc, excl_r, cv::Scalar(-2.0f), cv::FILLED);
 
             double second_val;
             cv::minMaxLoc(masked, nullptr, &second_val);
-            const float spatial_gap =
-                hotspot_peak - static_cast<float>(second_val);
+            const float spatial_gap = hotspot_peak - static_cast<float>(second_val);
 
-            const char* clarity;
-            if      (spatial_gap >= 0.15f && hot_px <= 10)  clarity = "CLEAR";
-            else if (spatial_gap >= 0.05f && hot_px <= 50)  clarity = "MODERATE";
-            else                                             clarity = "AMBIGUOUS";
+            const char* clarity =
+                (spatial_gap >= 0.15f && hot_px <= 10)  ? "CLEAR"    :
+                (spatial_gap >= 0.05f && hot_px <= 50)  ? "MODERATE" : "AMBIGUOUS";
 
             HB_INFO("bev_eval",
                     "  hotspot: peak={:.3f}  second={:.3f}  gap={:.3f}  "
@@ -423,15 +423,9 @@ void evaluateBevLocalization(
         HB_INFO("bev_eval",
                 "  offset {:2d} deg: pos_err={:.2f}m  rot_err={:.1f}deg  "
                 "ncc={:.3f}  distinct={:.3f}  top1_correct={}/{}",
-                d,
-                acc.pos_err  / n,
-                acc.rot_err  / n,
-                acc.ncc      / n,
-                acc.distinct / n,
+                d, acc.pos_err/n, acc.rot_err/n, acc.ncc/n, acc.distinct/n,
                 acc.correct, acc.total);
     }
-
-    // Highlight worst-case offset for a quick summary.
     const Acc& worst = accs[static_cast<size_t>(n_offsets - 1)];
     if (worst.total > 0) {
         const double n = static_cast<double>(worst.total);
@@ -440,6 +434,241 @@ void evaluateBevLocalization(
                 "{}/{} top-1 within {:.1f}m.",
                 n_offsets - 1, worst.pos_err / n, worst.correct, worst.total,
                 correct_pos_thresh);
+    }
+    HB_INFO("bev_eval", "Phase 1 complete.");
+
+    // -------------------------------------------------------------------------
+    // Phase 2: parameter grid sweep over (rotation_step x resolution).
+    // Finds the cheapest combination that achieves 100% top-M accuracy and
+    // recommends one step finer on each axis as a conservative margin.
+    // Outer loop: resolution (each unique value rebuilds the aggregate BEV).
+    // Inner loop: rotation_step (uses the already-built aggregate for that resolution).
+    // -------------------------------------------------------------------------
+    // Candidate lists: configured value is always index 0; preset values strictly
+    // coarser (cheaper) than the configured value are appended in order.
+    const std::vector<double> preset_steps = {5.0, 10.0, 15.0, 20.0, 30.0};
+    const std::vector<double> preset_res   = {0.05, 0.10, 0.15, 0.20, 0.25};
+
+    std::vector<double> step_cands, res_cands;
+    step_cands.push_back(params.rotation_step);
+    for (double s : preset_steps) {
+        if (s > params.rotation_step + 0.01) step_cands.push_back(s);
+    }
+    res_cands.push_back(params.resolution);
+    for (double r : preset_res) {
+        if (r > params.resolution + 0.001) res_cands.push_back(r);
+    }
+
+    HB_INFO("bev_eval",
+            "Phase 2: parameter grid sweep ({} nodes, top-{}, correct<={:.1f}m): "
+            "{} step x {} resolution combinations.",
+            n_nodes, top_m, correct_pos_thresh,
+            step_cands.size(), res_cands.size());
+
+    struct CombResult {
+        double step_deg;
+        double res_m;
+        int    correct;
+        int    total;
+        double mean_ms;  // mean NCC wall time per node [ms]
+    };
+    std::vector<CombResult> grid;
+    grid.reserve(step_cands.size() * res_cands.size());
+
+    for (double res : res_cands) {
+        BevParams rp  = params;
+        rp.resolution = res;
+
+        // Reuse the pre-built aggregate when the resolution matches; rebuild otherwise.
+        const BevImage* agg_ptr = nullptr;
+        BevImage        agg_local;
+        if (std::abs(res - params.resolution) < 1e-6) {
+            HB_INFO("bev_eval", "  res={:.3f} m/px: reusing pre-built aggregate BEV "
+                    "({}x{} px).", res,
+                    aggregate_bev.image.cols, aggregate_bev.image.rows);
+            agg_ptr = &aggregate_bev;
+        } else {
+            HB_INFO("bev_eval", "  res={:.3f} m/px: building aggregate BEV ...", res);
+            agg_local = buildAggregateBevImage(loaded_nodes, rp, num_threads);
+            if (agg_local.image.empty()) continue;
+            agg_ptr = &agg_local;
+            HB_INFO("bev_eval", "  res={:.3f} m/px: aggregate BEV ready ({}x{} px).",
+                    res, agg_local.image.cols, agg_local.image.rows);
+        }
+
+        for (double step : step_cands) {
+            BevParams cp     = params;
+            cp.resolution    = res;
+            cp.rotation_step = step;
+
+            const int this_angles =
+                std::max(1, static_cast<int>(std::round(360.0 / step)));
+            HB_INFO("bev_eval",
+                    "  [step={:.1f}deg, res={:.3f}m/px] testing {} nodes "
+                    "({} angles) ...",
+                    step, res, n_nodes, this_angles);
+
+            int    correct  = 0;
+            int    total    = 0;
+            double total_ms = 0.0;
+
+            for (const auto& nd : nodes) {
+                cv::Mat    query = buildQueryBevImage(*nd.cloud, cp);
+                const auto t0   = std::chrono::steady_clock::now();
+                auto       matches = matchBevTemplates(*agg_ptr, query, cp);
+                const auto t1   = std::chrono::steady_clock::now();
+                total_ms +=
+                    std::chrono::duration<double, std::milli>(t1 - t0).count();
+                ++total;
+
+                const int m = std::min(top_m, static_cast<int>(matches.size()));
+                for (int i = 0; i < m; ++i) {
+                    if (std::hypot(
+                            static_cast<double>(matches[i].x) - nd.true_x,
+                            static_cast<double>(matches[i].y) - nd.true_y)
+                            < correct_pos_thresh) {
+                        ++correct;
+                        break;
+                    }
+                }
+            }
+
+            const double mean_ms = total > 0 ? total_ms / total : 0.0;
+            HB_INFO("bev_eval",
+                    "  [step={:.1f}deg, res={:.3f}m/px] {}/{} correct "
+                    "@ {:.2f}ms/node{}",
+                    step, res, correct, total, mean_ms,
+                    correct == total ? "" : "  <-- MISS");
+
+            grid.push_back({step, res, correct, total, mean_ms});
+        }
+        HB_INFO("bev_eval", "  res={:.3f} m/px done.", res);
+    }
+
+    // Print table: rows = resolution candidates, columns = step candidates.
+    // Cell format: "pct%@ms" in a 14-char fixed-width field.
+    {
+        char buf[24];
+
+        // Header
+        std::string header = "            |";
+        for (double s : step_cands) {
+            snprintf(buf, sizeof(buf), " %5.1f deg   |", s);
+            header += buf;
+        }
+        HB_INFO("bev_eval", "{}", header);
+        HB_INFO("bev_eval", "{}", std::string(header.size(), '-'));
+
+        // Data rows
+        for (double res : res_cands) {
+            std::string row;
+            snprintf(buf, sizeof(buf), " %6.3f m/px |", res);
+            row += buf;
+            for (double step : step_cands) {
+                const CombResult* cr = nullptr;
+                for (const auto& g : grid) {
+                    if (std::abs(g.step_deg - step) < 0.01 &&
+                        std::abs(g.res_m   - res)   < 0.001) {
+                        cr = &g; break;
+                    }
+                }
+                if (!cr || cr->total == 0) {
+                    row += "    n/a     |";
+                } else {
+                    const int pct = cr->correct * 100 / cr->total;
+                    snprintf(buf, sizeof(buf), " %3d%%@%5.1fms |", pct, cr->mean_ms);
+                    row += buf;
+                }
+            }
+            HB_INFO("bev_eval", "{}", row);
+        }
+    }
+
+    // Gather reliable combinations (100% top-M correct) and sort by empirical time.
+    std::vector<const CombResult*> reliable;
+    for (const auto& g : grid) {
+        if (g.total > 0 && g.correct == g.total) reliable.push_back(&g);
+    }
+
+    if (reliable.empty()) {
+        HB_WARN("bev_eval",
+                "No parameter combination achieved 100%% top-{} accuracy. "
+                "Consider increasing bev_query_radius or adjusting z-filter limits.",
+                top_m);
+        return;
+    }
+
+    std::sort(reliable.begin(), reliable.end(),
+              [](const CombResult* a, const CombResult* b) {
+                  return a->mean_ms < b->mean_ms;
+              });
+
+    // Log all reliable combinations for reference.
+    std::string rel_list;
+    for (const auto* r : reliable) {
+        char buf[48];
+        snprintf(buf, sizeof(buf), " (%.1fdeg, %.3fm/px @ %.1fms)",
+                 r->step_deg, r->res_m, r->mean_ms);
+        rel_list += buf;
+    }
+    HB_INFO("bev_eval", "Reliable (100%%) combinations:{}", rel_list);
+
+    const CombResult* cheapest = reliable.front();
+    HB_INFO("bev_eval",
+            "Cheapest reliable: step={:.1f} deg, res={:.3f} m/px @ {:.2f}ms/node",
+            cheapest->step_deg, cheapest->res_m, cheapest->mean_ms);
+
+    // Conservative recommendation: step one candidate finer on each axis from
+    // the cheapest reliable combination.  The finer direction is toward index 0
+    // in each candidate list (index 0 = configured value = finest tested).
+    double rec_step = cheapest->step_deg;
+    double rec_res  = cheapest->res_m;
+    for (size_t i = 1; i < step_cands.size(); ++i) {
+        if (std::abs(step_cands[i] - cheapest->step_deg) < 0.01) {
+            rec_step = step_cands[i - 1]; break;
+        }
+    }
+    for (size_t i = 1; i < res_cands.size(); ++i) {
+        if (std::abs(res_cands[i] - cheapest->res_m) < 0.001) {
+            rec_res = res_cands[i - 1]; break;
+        }
+    }
+
+    // Look up empirical time for the recommended and baseline combinations.
+    double rec_ms      = 0.0;
+    double baseline_ms = 0.0;
+    for (const auto& g : grid) {
+        if (std::abs(g.step_deg - params.rotation_step) < 0.01 &&
+            std::abs(g.res_m   - params.resolution)     < 0.001) {
+            baseline_ms = g.mean_ms;
+        }
+        if (std::abs(g.step_deg - rec_step) < 0.01 &&
+            std::abs(g.res_m   - rec_res)   < 0.001) {
+            rec_ms = g.mean_ms;
+        }
+    }
+
+    const bool step_unchanged = std::abs(rec_step - params.rotation_step) < 0.01;
+    const bool res_unchanged  = std::abs(rec_res  - params.resolution)    < 0.001;
+
+    if (step_unchanged && res_unchanged) {
+        HB_INFO("bev_eval",
+                "Recommendation: current configuration ({:.1f} deg, {:.3f} m/px) "
+                "is at the reliability limit; no cheaper reliable setting found.",
+                params.rotation_step, params.resolution);
+    } else {
+        HB_INFO("bev_eval",
+                "Recommendation (one step finer on each axis from cheapest reliable):");
+        HB_INFO("bev_eval", "  bev_rotation_step_deg: {:.1f}{}",
+                rec_step, step_unchanged ? "  (no improvement on this axis)" : "");
+        HB_INFO("bev_eval", "  bev_resolution:        {:.3f}{}",
+                rec_res,  res_unchanged  ? "  (no improvement on this axis)" : "");
+        if (baseline_ms > 0.0 && rec_ms > 0.0) {
+            HB_INFO("bev_eval",
+                    "  Empirical NCC: {:.2f}ms/node vs {:.2f}ms/node current "
+                    "-> {:.1f}x faster",
+                    rec_ms, baseline_ms, baseline_ms / rec_ms);
+        }
     }
 }
 

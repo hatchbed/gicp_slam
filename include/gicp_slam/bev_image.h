@@ -113,16 +113,25 @@ BevMatchDebug matchBevTemplatesDebug(
     const cv::Mat& query_image,
     const BevParams& params);
 
-// Self-evaluation: for each loaded node, simulate the robot sitting at that node's
-// known position and facing it with a series of sub-step yaw offsets
-// {0, 1, ..., floor(rotation_step)-1} degrees, then run BEV localization and measure
-// position and rotation recovery accuracy.  Characterizes how within-step angle
-// quantization degrades localization before GICP refinement.
-// Results are logged via HB_INFO("bev_eval", ...) grouped by offset angle.
+// Self-evaluation with two phases:
+//
+//  Phase 1 (within-step offset sweep): for each loaded node, rotate its cloud by
+//  {0, 1, ..., floor(rotation_step)-1} degrees and run BEV NCC, reporting top-1
+//  position/rotation accuracy per offset.  Characterizes angular quantization
+//  sensitivity at the configured parameters.
+//
+//  Phase 2 (parameter grid sweep): runs NCC over a grid of (rotation_step x
+//  resolution) candidates coarser than the configured values, measures empirical
+//  NCC wall time per node, and reports a conservative parameter recommendation --
+//  the cheapest combination that achieves 100% top-M accuracy, stepped one level
+//  finer on each axis as margin.  top_m should be set to init_top_m_gicp.
+//
+// Results are logged via HB_INFO("bev_eval", ...).
 void evaluateBevLocalization(
     const std::vector<const MapNode*>& loaded_nodes,
     const BevImage& aggregate_bev,
     const BevParams& params,
+    int top_m,
     int num_threads = 1);
 
 }  // namespace gicp_slam

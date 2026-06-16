@@ -1655,7 +1655,8 @@ void GicpSlamNode::initThreadFunc() {
                 if (node.is_loaded && node.leaf_map) loaded_nodes.push_back(&node);
             }
         }
-        evaluateBevLocalization(loaded_nodes, aggregate_bev_, bev_params_, num_threads_);
+        evaluateBevLocalization(
+            loaded_nodes, aggregate_bev_, bev_params_, init_top_m_gicp_, num_threads_);
     }
 
     // GICP settings mirror the loop closure thread.
