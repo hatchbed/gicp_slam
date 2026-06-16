@@ -263,6 +263,7 @@ private:
     int    slam_map_knn_          = 10;    // KNN for node covariance estimation
 
     int    gicp_max_iterations_    = 20;
+    int    odom_max_iter_          = 10;
     double gicp_max_correspondence_ = 1.0;
 
     // Lidar odometry quality gates

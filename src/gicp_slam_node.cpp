@@ -101,7 +101,10 @@ void GicpSlamNode::onInit() {
                    .min(0.1).max(20.0).dynamic().declare();
 
     params_->param(&gicp_max_iterations_, "gicp_max_iterations", 20,
-                   "Max iterations per GICP call").min(1).max(200).dynamic().declare();
+                   "Max iterations per GICP call (LC and init)").min(1).max(200).dynamic().declare();
+    params_->param(&odom_max_iter_, "odom_max_iter", 10,
+                   "Max GICP iterations for odom registration (warm-start; fewer needed than LC)")
+                   .min(1).max(200).dynamic().declare();
     params_->param(&gicp_max_correspondence_, "gicp_max_correspondence", 1.0,
                    "Max correspondence distance for GICP [m]")
                    .min(0.01).max(10.0).dynamic().declare();
@@ -933,7 +936,7 @@ bool GicpSlamNode::processLidarOdometry(
     small_gicp::RegistrationSetting setting;
     setting.type = small_gicp::RegistrationSetting::VGICP;
     setting.max_correspondence_distance = gicp_max_correspondence_;
-    setting.max_iterations = gicp_max_iterations_;
+    setting.max_iterations = odom_max_iter_;
     setting.num_threads = num_threads_;
 
     const auto gicp = lidar_utils::registerRaw(
