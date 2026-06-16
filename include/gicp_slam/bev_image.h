@@ -134,4 +134,35 @@ void evaluateBevLocalization(
     int top_m,
     int num_threads = 1);
 
+// Settings for the GICP top-M self-evaluation (Phase 3).
+// All GICP parameters should mirror the values used in initThreadFunc.
+struct BevGicpEvalSettings {
+    double coarse_corr_dist          = 3.0;   // [m] coarse GICP correspondence distance
+    int    coarse_max_iter           = 15;    // coarse GICP max iterations
+    double coarse_min_inlier_percent = 80.0;  // coarse GICP inlier threshold [%]
+    double fine_corr_dist            = 1.0;   // [m] fine GICP correspondence distance
+    int    fine_max_iter             = 20;    // fine GICP max iterations
+    double fine_min_inlier_percent   = 80.0;  // fine GICP inlier threshold [%]
+    int    source_knn                = 10;    // KNN for source cloud normal estimation
+    int    max_m                     = 10;    // maximum M value to sweep
+    double correct_pos_thresh        = 1.0;   // [m] max error to count a result as correct
+    double max_target_dist           = 15.0;  // [m] max distance to GICP target node
+};
+
+// Phase 3: sweep init_top_m_gicp to find the minimum M that achieves reliable GICP
+// initialization.  For each loaded node A (acting as a live node), runs NCC at the
+// configured BEV parameters to get the top-max_m candidates, then for each candidate
+// finds the nearest loaded node B (B != A) and runs coarse + fine GICP.  Never
+// registers A against its own map -- the nearest different node is always chosen as
+// the target.  Reports NCC and GICP success rates vs M and recommends the smallest
+// M where GICP success reaches 100% (plus one margin step).
+//
+// Results are logged via HB_INFO("bev_eval", ...).
+void evaluateBevGicpTopM(
+    const std::vector<const MapNode*>& loaded_nodes,
+    const BevImage& aggregate_bev,
+    const BevParams& bev_params,
+    const BevGicpEvalSettings& settings,
+    int num_threads = 1);
+
 }  // namespace gicp_slam

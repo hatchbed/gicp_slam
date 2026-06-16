@@ -672,4 +672,226 @@ void evaluateBevLocalization(
     }
 }
 
+void evaluateBevGicpTopM(
+    const std::vector<const MapNode*>& loaded_nodes,
+    const BevImage& aggregate_bev,
+    const BevParams& bev_params,
+    const BevGicpEvalSettings& settings,
+    int num_threads)
+{
+    if (loaded_nodes.empty() || aggregate_bev.image.empty()) return;
+
+    const int n_nodes = static_cast<int>(loaded_nodes.size());
+    const int max_m   = settings.max_m;
+
+    // Precompute map-frame poses for all loaded nodes.
+    std::vector<Eigen::Isometry3d> node_poses;
+    node_poses.reserve(static_cast<size_t>(n_nodes));
+    for (const auto* node : loaded_nodes) {
+        node_poses.push_back(lidar_utils::poseToIsometry(*node->pose));
+    }
+
+    small_gicp::RegistrationSetting coarse_setting;
+    coarse_setting.type = small_gicp::RegistrationSetting::VGICP;
+    coarse_setting.max_correspondence_distance = settings.coarse_corr_dist;
+    coarse_setting.max_iterations              = settings.coarse_max_iter;
+    coarse_setting.num_threads                 = num_threads;
+
+    small_gicp::RegistrationSetting fine_setting;
+    fine_setting.type = small_gicp::RegistrationSetting::VGICP;
+    fine_setting.max_correspondence_distance = settings.fine_corr_dist;
+    fine_setting.max_iterations              = settings.fine_max_iter;
+    fine_setting.num_threads                 = num_threads;
+
+    HB_INFO("bev_eval",
+            "Phase 3: GICP top-M sweep ({} nodes, max_m={}, "
+            "pos_thresh={:.2f}m, fine_min_inlier={:.0f}%) ...",
+            n_nodes, max_m, settings.correct_pos_thresh,
+            settings.fine_min_inlier_percent);
+
+    // Per-M cumulative success counts across all nodes.
+    std::vector<int> ncc_success(static_cast<size_t>(max_m), 0);
+    std::vector<int> gicp_success(static_cast<size_t>(max_m), 0);
+    int nodes_tested = 0;
+
+    for (int ni = 0; ni < n_nodes; ++ni) {
+        const auto* node_a = loaded_nodes[static_cast<size_t>(ni)];
+        if (!node_a->leaf_map) continue;
+
+        const Eigen::Isometry3d& T_map_a = node_poses[static_cast<size_t>(ni)];
+        const double true_x = T_map_a.translation().x();
+        const double true_y = T_map_a.translation().y();
+        const double true_z = T_map_a.translation().z();
+
+        HB_INFO("bev_eval", "[{}/{}] node {} GICP eval ...",
+                ni + 1, n_nodes, node_a->id);
+
+        // Extract source cloud with proper KNN so normals are usable by GICP.
+        auto source = lidar_utils::extractSourceCloud(
+            *node_a->leaf_map, settings.source_knn, num_threads);
+        if (!source || source->empty()) {
+            HB_WARN("bev_eval", "  node {}: empty source cloud, skipping.", node_a->id);
+            continue;
+        }
+
+        // NCC against the aggregate BEV (note: includes node_a's own cloud).
+        cv::Mat query      = buildQueryBevImage(*source, bev_params);
+        auto    candidates = matchBevTemplates(aggregate_bev, query, bev_params);
+
+        const int k = std::min(max_m, static_cast<int>(candidates.size()));
+        if (k == 0) {
+            HB_WARN("bev_eval", "  node {}: no NCC candidates, skipping.", node_a->id);
+            continue;
+        }
+
+        ++nodes_tested;
+
+        // First rank (1-indexed) at which NCC / GICP succeeded; max_m+1 = never.
+        int ncc_first_rank  = max_m + 1;
+        int gicp_first_rank = max_m + 1;
+
+        for (int i = 0; i < k; ++i) {
+            const auto&  cand        = candidates[static_cast<size_t>(i)];
+            const double ncc_pos_err = std::hypot(
+                static_cast<double>(cand.x) - true_x,
+                static_cast<double>(cand.y) - true_y);
+            const bool ncc_ok = ncc_pos_err < settings.correct_pos_thresh;
+            if (ncc_ok && ncc_first_rank > max_m) ncc_first_rank = i + 1;
+
+            // Find the nearest loaded node B != node_a with a valid gicp_map.
+            double best_dist = std::numeric_limits<double>::max();
+            int    best_bidx = -1;
+            for (int bi = 0; bi < n_nodes; ++bi) {
+                if (loaded_nodes[static_cast<size_t>(bi)]->id == node_a->id) continue;
+                if (!loaded_nodes[static_cast<size_t>(bi)]->gicp_map)         continue;
+                const Eigen::Isometry3d& T_b = node_poses[static_cast<size_t>(bi)];
+                const double dist = std::hypot(
+                    T_b.translation().x() - static_cast<double>(cand.x),
+                    T_b.translation().y() - static_cast<double>(cand.y));
+                if (dist < best_dist) { best_dist = dist; best_bidx = bi; }
+            }
+
+            if (best_bidx < 0 || best_dist > settings.max_target_dist) {
+                HB_INFO("bev_eval",
+                        "  candidate {}/{}: ncc_err={:.2f}m [{}] "
+                        "no valid target within {:.1f}m (nearest={:.1f}m)",
+                        i + 1, k, ncc_pos_err, ncc_ok ? "ok" : "MISS",
+                        settings.max_target_dist, best_dist);
+                continue;
+            }
+
+            const auto*              node_b = loaded_nodes[static_cast<size_t>(best_bidx)];
+            const Eigen::Isometry3d& T_map_b = node_poses[static_cast<size_t>(best_bidx)];
+
+            // NCC-estimated map pose of A (z taken from A's true z to keep 2D init flat).
+            Eigen::Isometry3d T_map_live = Eigen::Isometry3d::Identity();
+            T_map_live.translation() = Eigen::Vector3d(
+                static_cast<double>(cand.x),
+                static_cast<double>(cand.y),
+                true_z);
+            T_map_live.linear() = Eigen::AngleAxisd(
+                static_cast<double>(cand.theta),
+                Eigen::Vector3d::UnitZ()).toRotationMatrix();
+
+            // Initial transform in target (B) frame.
+            Eigen::Isometry3d T_init = T_map_b.inverse() * T_map_live;
+
+            // Coarse GICP stage.
+            Eigen::Isometry3d fine_init_T = T_init;
+            if (node_b->coarse_gicp_map) {
+                auto coarse_result = lidar_utils::registerClouds(
+                    *node_b->coarse_gicp_map, *source, T_init,
+                    coarse_setting, settings.coarse_min_inlier_percent);
+                if (!coarse_result) {
+                    HB_INFO("bev_eval",
+                            "  candidate {}/{}: ncc_err={:.2f}m [{}] "
+                            "target=node {} (dist={:.1f}m) coarse=FAIL",
+                            i + 1, k, ncc_pos_err, ncc_ok ? "ok" : "MISS",
+                            node_b->id, best_dist);
+                    continue;
+                }
+                fine_init_T = coarse_result->T_target_source;
+            }
+
+            // Fine GICP stage.
+            auto fine_result = lidar_utils::registerClouds(
+                *node_b->gicp_map, *source, fine_init_T,
+                fine_setting, settings.fine_min_inlier_percent);
+            if (!fine_result) {
+                HB_INFO("bev_eval",
+                        "  candidate {}/{}: ncc_err={:.2f}m [{}] "
+                        "target=node {} (dist={:.1f}m) coarse=PASS fine=FAIL",
+                        i + 1, k, ncc_pos_err, ncc_ok ? "ok" : "MISS",
+                        node_b->id, best_dist);
+                continue;
+            }
+
+            // Map-frame pose of A derived from GICP result.
+            const Eigen::Isometry3d T_map_a_result = T_map_b * fine_result->T_target_source;
+            const double gicp_pos_err = std::hypot(
+                T_map_a_result.translation().x() - true_x,
+                T_map_a_result.translation().y() - true_y);
+            const bool gicp_ok = gicp_pos_err < settings.correct_pos_thresh;
+
+            HB_INFO("bev_eval",
+                    "  candidate {}/{}: ncc_err={:.2f}m [{}] "
+                    "target=node {} (dist={:.1f}m) coarse=PASS fine=PASS "
+                    "gicp_err={:.2f}m [{}]",
+                    i + 1, k, ncc_pos_err, ncc_ok ? "ok" : "MISS",
+                    node_b->id, best_dist,
+                    gicp_pos_err, gicp_ok ? "ok" : "MISS");
+
+            if (gicp_ok && gicp_first_rank > max_m) gicp_first_rank = i + 1;
+        }
+
+        HB_INFO("bev_eval",
+                "  node {}: ncc_first_rank={} gicp_first_rank={}",
+                node_a->id,
+                ncc_first_rank  <= max_m ? ncc_first_rank  : -1,
+                gicp_first_rank <= max_m ? gicp_first_rank : -1);
+
+        for (int m = 1; m <= max_m; ++m) {
+            if (ncc_first_rank  <= m) ++ncc_success[static_cast<size_t>(m - 1)];
+            if (gicp_first_rank <= m) ++gicp_success[static_cast<size_t>(m - 1)];
+        }
+    }
+
+    // Summary table.
+    HB_INFO("bev_eval", "Phase 3 results ({} nodes tested):", nodes_tested);
+    HB_INFO("bev_eval", "  M | NCC correct       | GICP success");
+    HB_INFO("bev_eval", "  --+-------------------+-------------------");
+    for (int m = 1; m <= max_m; ++m) {
+        const int nc = ncc_success[static_cast<size_t>(m - 1)];
+        const int gc = gicp_success[static_cast<size_t>(m - 1)];
+        const int np = nodes_tested > 0 ? nc * 100 / nodes_tested : 0;
+        const int gp = nodes_tested > 0 ? gc * 100 / nodes_tested : 0;
+        HB_INFO("bev_eval",
+                "  {} | {:2d}/{:2d}  ({:3d}%)       | {:2d}/{:2d}  ({:3d}%)",
+                m, nc, nodes_tested, np, gc, nodes_tested, gp);
+    }
+
+    // Recommend smallest M where GICP success = 100%, plus one margin.
+    int min_m_gicp = -1;
+    for (int m = 1; m <= max_m; ++m) {
+        if (nodes_tested > 0 && gicp_success[static_cast<size_t>(m - 1)] == nodes_tested) {
+            min_m_gicp = m;
+            break;
+        }
+    }
+
+    if (min_m_gicp < 0) {
+        HB_WARN("bev_eval",
+                "Phase 3: no M <= {} achieved 100% GICP success. "
+                "Consider increasing max_m or adjusting GICP/BEV settings.",
+                max_m);
+    } else {
+        const int rec_m = min_m_gicp + 1;
+        HB_INFO("bev_eval",
+                "Recommendation: init_top_m_gicp: {} "
+                "(first 100% GICP at M={}, +1 margin -> {})",
+                rec_m, min_m_gicp, rec_m);
+    }
+    HB_INFO("bev_eval", "Phase 3 complete.");
+}
+
 }  // namespace gicp_slam

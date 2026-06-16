@@ -1660,6 +1660,18 @@ void GicpSlamNode::initThreadFunc() {
         }
         evaluateBevLocalization(
             loaded_nodes, aggregate_bev_, bev_params_, init_top_m_gicp_, num_threads_);
+
+        BevGicpEvalSettings gicp_eval;
+        gicp_eval.coarse_corr_dist          = lc_coarse_corr_dist_;
+        gicp_eval.coarse_max_iter           = lc_coarse_max_iter_;
+        gicp_eval.coarse_min_inlier_percent = lc_coarse_min_inlier_percent_;
+        gicp_eval.fine_corr_dist            = gicp_max_correspondence_;
+        gicp_eval.fine_max_iter             = gicp_max_iterations_;
+        gicp_eval.fine_min_inlier_percent   = init_min_inlier_percent_;
+        gicp_eval.source_knn                = slam_map_knn_;
+        gicp_eval.max_m                     = std::max(init_top_m_gicp_ + 3, 10);
+        evaluateBevGicpTopM(
+            loaded_nodes, aggregate_bev_, bev_params_, gicp_eval, num_threads_);
     }
 
     // GICP settings mirror the loop closure thread.
