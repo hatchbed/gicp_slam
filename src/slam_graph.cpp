@@ -434,6 +434,8 @@ void SlamGraph::optimize(int max_iterations) {
     options.max_num_iterations = max_iterations;
     options.linear_solver_type = ceres::SPARSE_NORMAL_CHOLESKY;
     options.minimizer_progress_to_stdout = false;
+    options.num_threads = 1;  // 2D sparse graph; threaded eval has negative ROI and
+                              // the "all cores" default causes CPU oversubscription.
 
     ceres::Solver::Summary summary;
     ceres::Solve(options, &problem, &summary);
