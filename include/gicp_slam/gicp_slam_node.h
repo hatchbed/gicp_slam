@@ -31,6 +31,7 @@
 #include <atomic>
 #include <chrono>
 #include <condition_variable>
+#include <fstream>
 #include <limits>
 #include <memory>
 #include <mutex>
@@ -97,6 +98,12 @@ private:
     void onTwist(
         const geometry_msgs::msg::TwistWithCovarianceStamped::ConstSharedPtr& msg);
 
+    // Ground-truth odometry (e.g. Gazebo OdometryPublisher /sim/odom), buffered
+    // for time-aligned lookup. Used only for diagnostics: comparing the lidar
+    // odometry pose against truth to measure accumulated drift. Subscribed only
+    // when the diagnostics CSV is enabled.
+    void onGroundTruth(const nav_msgs::msg::Odometry::ConstSharedPtr& msg);
+
     // -------------------------------------------------------------------------
     // Service handlers
     // -------------------------------------------------------------------------
@@ -119,9 +126,41 @@ private:
         const small_gicp::PointCloud::Ptr& cloud_base,
         const rclcpp::Time& stamp);
 
-    // Build the anchor GaussianVoxelMap from the current leaf voxelmap.
-    // Build odom anchor GaussianVoxelMap directly from a raw point cloud frame.
-    void buildAnchorMap(const small_gicp::PointCloud& cloud_base);
+    // Outcome of evaluating the lidar-odometry quality gates against one GICP
+    // registration result. Pure function of the result and the inputs; touches
+    // no member state, so it can be reused for the primary and fallback passes.
+    struct OdomGateResult {
+        bool   passed      = false;
+        int    gate_failed = 0;     // 0 none, 1 converge, 2 inlier, 3 cond, 4 mahal
+        double condition   = 0.0;   // GICP Hessian condition number
+        double mahal_d2    = -1.0;  // Mahalanobis D^2 vs DR; -1 if not evaluated
+        Info6d cov_anchor  = Info6d::Identity();  // GICP covariance (no noise floor)
+    };
+
+    // Run the four lidar-odometry quality gates (convergence, inlier percent,
+    // condition number, Mahalanobis vs dead-reckoning) on a registration result.
+    // T_init is the DR initial guess (innovation reference); sigma_dr_gate is the
+    // DR covariance accumulated since the last successful registration.
+    OdomGateResult evaluateOdomGate(const RegistrationResult& gicp,
+                                    const Eigen::Isometry3d& T_init,
+                                    const Info6d& sigma_dr_gate) const;
+
+    // Build odom anchor GaussianVoxelMap(s) directly from a raw point cloud frame.
+    // T_place positions the frame within the anchor frame; pass the current
+    // anchor-relative pose for an in-place refresh, or Identity at anchor reset
+    // (when the robot is at the anchor origin).
+    void buildAnchorMap(const small_gicp::PointCloud& cloud_base,
+                        const Eigen::Isometry3d& T_place = Eigen::Isometry3d::Identity());
+
+    // Rebuild the single-frame odom anchor from the current frame WITHOUT moving
+    // the anchor origin or creating a graph node. Used on accumulated rotation to
+    // restore registration overlap during in-place turning; the node's leaf map
+    // keeps accumulating across the refresh.
+    void refreshAnchorInPlace(const small_gicp::PointCloud::Ptr& cloud_base);
+
+    // Why the current odom anchor was (re)built. Recorded per scan in the
+    // diagnostics to distinguish the anchor's useful lifetime by cause.
+    enum class AnchorReason { STARTUP = 0, NODE = 1, FAILURE = 2, ROTATION = 3 };
 
     // Reset the anchor without creating a new SLAM node (failure recovery).
     // Sets the new anchor origin from dead-reckoning (T_odom_anchor_ chained
@@ -129,15 +168,20 @@ private:
     // bootstraps the new anchor from cloud_base so GICP resumes on the next scan.
     void resetAnchor(
         const rclcpp::Time& scan_stamp,
-        const small_gicp::PointCloud::Ptr& cloud_base);
+        const small_gicp::PointCloud::Ptr& cloud_base,
+        AnchorReason reason);
 
     // -------------------------------------------------------------------------
     // SLAM logic
     // -------------------------------------------------------------------------
 
+    // failure_triggered: true when the node is being created because the odom
+    // anchor failed (5 consecutive quality-gate failures) rather than from the
+    // normal travel-distance trigger; forwarded to resetAnchor for diagnostics.
     void createNewNode(
         const rclcpp::Time& scan_stamp,
-        const small_gicp::PointCloud::Ptr& cloud_base);
+        const small_gicp::PointCloud::Ptr& cloud_base,
+        bool failure_triggered);
 
     void createStartupProvisionalNode(const rclcpp::Time& scan_stamp,
                                        const small_gicp::PointCloud::Ptr& slam_frame);
@@ -209,6 +253,7 @@ private:
     rclcpp::Subscription<sensor_msgs::msg::PointCloud2>::SharedPtr cloud_sub_;
     rclcpp::Subscription<
         geometry_msgs::msg::TwistWithCovarianceStamped>::SharedPtr twist_sub_;
+    rclcpp::Subscription<nav_msgs::msg::Odometry>::SharedPtr gt_sub_;
 
     rclcpp::Publisher<sensor_msgs::msg::PointCloud2>::SharedPtr map_pub_;
     rclcpp::Publisher<visualization_msgs::msg::MarkerArray>::SharedPtr graph_pub_;
@@ -244,6 +289,7 @@ private:
     double frame_min_distance_   = 0.1;    // min XY travel between accumulated frames [m]
     double frame_min_angle_      = 0.524;  // min rotation between accumulated frames [rad]
     double node_travel_distance_ = 3.0;    // XY travel from anchor start to create a node [m]
+    double node_travel_angle_    = 0.5;    // rotation since anchor build -> in-place refresh [rad]
     int    num_threads_ = 4;
 
     // Odom path: anchor GaussianVoxelMap built once per reset directly from raw frame
@@ -265,6 +311,18 @@ private:
     int    gicp_max_iterations_    = 20;
     int    odom_max_iter_          = 10;
     double gicp_max_correspondence_ = 1.0;
+
+    // Odom two-stage fallback: when the single-stage registration fails the
+    // quality gate, retry with a coarse pass (larger cell map, wider
+    // correspondence distance) to recover a better alignment, then refine
+    // against the normal anchor map. Mirrors the loop-closure coarse-to-fine
+    // path. Only the refined result is accepted, and only if it passes the same
+    // gates -- the fallback recovers marginal-overlap matches without lowering
+    // the acceptance bar.
+    bool   odom_two_stage_fallback_ = true;
+    double odom_coarse_cell_size_   = 2.0;  // coarse anchor GaussianVoxelMap cell [m]
+    double odom_coarse_corr_dist_   = 3.0;  // coarse correspondence distance [m]
+    int    odom_coarse_max_iter_    = 15;   // coarse-stage max GICP iterations
 
     // Lidar odometry quality gates
     double odom_min_inlier_percent_  = 80.0;    // min GICP inlier percent
@@ -367,12 +425,11 @@ private:
     // Mahalanobis gate window always matches the innovation window (T_diff).
     Info6d sigma_dr_gate_ = Info6d::Zero();
 
-    // Inter-node lidar odom edge data saved at each node creation for the edge to the
-    // next node. Delta = GICP-based or DR-based displacement from the saved anchor
-    // origin to the trigger scan (in anchor-local frame). Covariance = GICP covariance
-    // when registration succeeded, or accumulated DR covariance as fallback. Both must
-    // be captured before resetAnchor() runs at the end of createNewNode().
-    Eigen::Isometry3d prev_node_lidar_odom_delta_ = Eigen::Isometry3d::Identity();
+    // Inter-node lidar odom edge covariance saved at each node creation for the edge
+    // to the next node. Covariance = GICP covariance when registration succeeded, or
+    // accumulated DR covariance as fallback. Captured before resetAnchor() runs at the
+    // end of createNewNode(). The edge delta is NOT saved here -- it is computed at the
+    // next node creation as the displacement between consecutive node anchor origins.
     Info6d            prev_node_lidar_odom_cov_   = Info6d::Zero();
     bool              has_prev_node_lidar_odom_   = false;
     // Provenance of prev_node_lidar_odom_cov_: true if at least one GICP
@@ -404,6 +461,19 @@ private:
     // GaussianVoxelMap snapshot of the current anchor, built from current_leaf_map_
     // after the first frame accumulates. Held fixed for the anchor period.
     small_gicp::GaussianVoxelMap::Ptr anchor_gicp_map_;
+    // Coarse anchor map (larger cell) for the odom two-stage fallback. Built
+    // alongside anchor_gicp_map_ from the same preprocessed cloud on each reset.
+    small_gicp::GaussianVoxelMap::Ptr anchor_coarse_gicp_map_;
+
+    // Lifetime tracking for the current odom anchor (diagnostics): successful
+    // registrations against it and why it was last built. Reset in resetAnchor.
+    size_t anchor_age_    = 0;
+    int    anchor_reason_ = 0;  // AnchorReason
+
+    // Lidar-odom pose (odom frame) when the anchor map was last (re)built. Used to
+    // measure accumulated rotation since the last refresh for the in-place
+    // rotation re-anchor trigger. Set in resetAnchor and refreshAnchorInPlace.
+    Eigen::Isometry3d anchor_refresh_pose_ = Eigen::Isometry3d::Identity();
 
     int    consecutive_failures_ = 0;
     size_t odom_scan_count_     = 0;  // for odom profiler print interval
@@ -423,12 +493,74 @@ private:
     size_t instr_odom_fail_     = 0;    // odom quality-gate failures this window
     size_t instr_anchor_reset_  = 0;    // failure-triggered re-anchors (drift seams)
     size_t instr_scan_drops_    = 0;    // scans dropped at the input (keep-latest shed)
+    size_t scan_drops_total_    = 0;    // monotonic drop count (for per-scan diag delta)
     size_t instr_twists_        = 0;    // twist msgs this window
     double instr_twist_gap_max_ = 0.0;  // max twist inter-arrival this window [s]
 
     // Emit a periodic pipeline-health summary (worker duty cycle, buffer lag,
     // twist/scan rates, drops, failures) and reset the window. Called by the worker.
     void reportPipelineHealthIfDue();
+
+    // --- Per-scan odometry diagnostics (CSV) ---
+    // Disabled unless diag_csv_path_ is non-empty. The CSV is opened once at
+    // startup and one row is appended per scan that runs the odometry quality
+    // gate. All access is from the odom worker thread, so no lock is needed.
+    // Captures per-scan timing, point counts, GICP quality, the innovation
+    // (GICP result vs DR initial guess) and DR motion since the last GICP, and
+    // the quality-gate outcome -- enough to separate DR-bias accumulation,
+    // degenerate geometry, and CPU-load starvation as failure causes offline.
+    struct OdomDiag {
+        bool   converged    = false;
+        size_t iterations   = 0;
+        size_t num_inliers  = 0;
+        double inlier_pct   = 0.0;
+        double condition    = 0.0;   // GICP Hessian condition number
+        double buf_lag_ms   = 0.0;   // scan stamp behind newest integrated twist
+        bool   lookup_miss  = false; // scan stamp not covered by the pose buffer
+        double innov_t      = 0.0;   // |GICP - initial guess| translation [m]
+        double innov_r      = 0.0;   // |GICP - initial guess| rotation [rad]
+        double innov_x      = 0.0;   // signed innovation x in base frame [m]
+        double innov_y      = 0.0;   // signed innovation y in base frame [m]
+        double innov_yaw    = 0.0;   // signed innovation yaw [rad]
+        bool   gt_valid     = false; // ground-truth pose available at this scan
+        double gt_dx        = 0.0;   // lidar-odom drift vs truth, x [m]
+        double gt_dy        = 0.0;   // lidar-odom drift vs truth, y [m]
+        double gt_dyaw      = 0.0;   // lidar-odom drift vs truth, yaw [rad]
+        double gt_dist      = 0.0;   // lidar-odom drift vs truth, |xy| [m]
+        double mo_x         = 0.0;   // map->odom correction translation x [m]
+        double mo_y         = 0.0;   // map->odom correction translation y [m]
+        double mo_yaw       = 0.0;   // map->odom correction yaw [rad]
+        int    init_state   = 0;     // localization init state (NONE..FOUND)
+        double prov_x       = 0.0;   // provisional offset translation x [m] (PARTIAL)
+        double prov_y       = 0.0;   // provisional offset translation y [m] (PARTIAL)
+        double prov_yaw     = 0.0;   // provisional offset yaw [rad] (PARTIAL)
+        double dr_delta_t   = 0.0;   // DR translation since last GICP guess [m]
+        double dr_delta_r   = 0.0;   // DR rotation since last GICP guess [rad]
+        double mahal_d2     = -1.0;  // Mahalanobis D^2 vs DR; -1 if not evaluated
+        double mahal_thr    = 0.0;
+        bool   passed       = false;
+        int    gate_failed  = 0;     // 0 none, 1 converge, 2 inlier, 3 cond, 4 mahal
+        int    fallback     = 0;     // 0 not used, 1 used+failed, 2 used+rescued
+        int    consec_fail  = 0;
+        bool   anchor_reset = false; // this scan triggered a failure-reset
+        size_t anchor_age   = 0;     // successful regs against current anchor before this scan
+        int    anchor_reason = 0;    // why current anchor was built: 0 startup, 1 node, 2 failure
+        size_t n_in         = 0;     // input points (base frame, pre-downsample)
+        size_t n_ds         = 0;     // points after frame voxel downsample
+        double t_gicp_ms    = 0.0;   // GICP registration time
+    } diag_;
+
+    std::string   diag_csv_path_;          // CSV output path; empty = disabled
+    std::ofstream diag_csv_;               // open only when diagnostics enabled
+    double        diag_last_scan_stamp_ = 0.0;  // previous logged scan stamp [s]
+    size_t        diag_last_drops_      = 0;    // scan_drops_total_ at previous row
+
+    // Open the diagnostics CSV and write the header (no-op if path is empty).
+    void openDiagCsv();
+    // Append one row from diag_ plus the per-scan timing/count fields. Called by
+    // processScan after processLidarOdometry; no-op when the CSV is closed.
+    void writeDiagRow(const rclcpp::Time& stamp, double scan_dt_ms, size_t drops,
+                      double t_odom_ms);
 
     // Best available lidar odom pose in odom frame. Updated by processLidarOdometry
     // on every scan: GICP result on success, last-GICP + DR delta on failure.
@@ -469,6 +601,15 @@ private:
     // Window size is configured via pose_buffer_max_age (default 30 s) in onInit().
     double                                   pose_buffer_max_age_ = 30.0;
     hatchbed_common::transforms::PoseBuffer  pose_buffer_;
+
+    // Ground-truth pose buffer (diagnostics only). Written by onGroundTruth on
+    // the executor thread, read by the odom worker, so guarded by gt_mutex_.
+    // gt_align_ removes the constant offset between the lidar-odom and truth
+    // origins (captured on the first sample) so the logged error is pure drift.
+    std::mutex                               gt_mutex_;
+    hatchbed_common::transforms::PoseBuffer  gt_buffer_;
+    Eigen::Isometry3d                        gt_align_   = Eigen::Isometry3d::Identity();
+    bool                                     gt_aligned_ = false;
 
     // -------------------------------------------------------------------------
     // Odometry worker thread

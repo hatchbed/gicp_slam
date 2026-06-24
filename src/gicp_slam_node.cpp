@@ -31,6 +31,7 @@
 #include <algorithm>
 #include <chrono>
 #include <cmath>
+#include <iomanip>
 #include <limits>
 #include <pthread.h>
 #include <sched.h>
@@ -99,6 +100,12 @@ void GicpSlamNode::onInit() {
     params_->param(&node_travel_distance_, "node_travel_distance", 3.0,
                    "XY travel from anchor start required to create a new graph node [m]")
                    .min(0.1).max(20.0).dynamic().declare();
+    params_->param(&node_travel_angle_, "node_travel_angle", 0.5,
+                   "Accumulated rotation since the last anchor build that triggers an "
+                   "in-place single-frame anchor refresh [rad]. Restores registration "
+                   "overlap during in-place turning without moving the anchor origin or "
+                   "creating a graph node (nodes stay travel-distance based).")
+                   .min(0.05).max(3.14159).dynamic().declare();
 
     params_->param(&gicp_max_iterations_, "gicp_max_iterations", 20,
                    "Max iterations per GICP call (LC and init)").min(1).max(200).dynamic().declare();
@@ -108,6 +115,19 @@ void GicpSlamNode::onInit() {
     params_->param(&gicp_max_correspondence_, "gicp_max_correspondence", 1.0,
                    "Max correspondence distance for GICP [m]")
                    .min(0.01).max(10.0).dynamic().declare();
+    params_->param(&odom_two_stage_fallback_, "odom_two_stage_fallback", true,
+                   "On odom quality-gate failure, retry with a coarse-then-fine GICP pass "
+                   "before counting the scan as failed (recovers marginal-overlap matches)")
+                   .dynamic().declare();
+    params_->param(&odom_coarse_cell_size_, "odom_coarse_cell_size", 2.0,
+                   "Coarse anchor GaussianVoxelMap cell size for the odom fallback [m]")
+                   .min(0.1).max(5.0).declare();
+    params_->param(&odom_coarse_corr_dist_, "odom_coarse_corr_dist", 3.0,
+                   "Coarse correspondence distance for the odom fallback [m]")
+                   .min(0.1).max(20.0).dynamic().declare();
+    params_->param(&odom_coarse_max_iter_, "odom_coarse_max_iter", 15,
+                   "Max GICP iterations for the coarse stage of the odom fallback")
+                   .min(1).max(100).dynamic().declare();
     params_->param(&num_threads_, "num_threads", 4,
                    "Threads for GICP preprocessing and registration")
                    .min(1).max(16).declare();
@@ -116,6 +136,11 @@ void GicpSlamNode::onInit() {
                    "A larger window prevents aged-out trigger scans from injecting "
                    "anchor-reset jumps under CPU load.")
                    .min(1.0).max(300.0).declare();
+    params_->param(&diag_csv_path_, "diag_csv_path", std::string(""),
+                   "If non-empty, append one row of per-scan lidar-odometry "
+                   "diagnostics (timing, quality, innovation vs dead-reckoning, gate "
+                   "outcome) to this CSV file for offline load-level analysis.")
+                   .declare();
 
     params_->param(&odom_anchor_cell_size_, "odom_anchor_cell_size", 0.3,
                    "GaussianVoxelMap cell size for odom registration [m]")
@@ -291,6 +316,7 @@ void GicpSlamNode::onInit() {
 
     // Re-initialize the pose buffer with the configured window size.
     pose_buffer_ = hatchbed_common::transforms::PoseBuffer(pose_buffer_max_age_);
+    gt_buffer_   = hatchbed_common::transforms::PoseBuffer(pose_buffer_max_age_);
 
     // Calculate the exact D^2 threshold using the inverse CDF
     int dof = mode_3d_ ? 6 : 3;
@@ -377,6 +403,17 @@ void GicpSlamNode::onInit() {
                   std::placeholders::_1, std::placeholders::_2));
 
     instr_window_start_ = std::chrono::steady_clock::now();
+
+    openDiagCsv();
+
+    // Ground-truth subscription is only useful for the drift diagnostic, so it
+    // is created only when the CSV is enabled. Remap "ground_truth" to the sim
+    // ground-truth odometry (e.g. /sim/odom from the Gazebo OdometryPublisher).
+    if (diag_csv_.is_open()) {
+        gt_sub_ = create_subscription<nav_msgs::msg::Odometry>(
+            "ground_truth", rclcpp::SensorDataQoS(),
+            std::bind(&GicpSlamNode::onGroundTruth, this, std::placeholders::_1));
+    }
 
     odom_running_ = true;
     odom_thread_  = std::thread(&GicpSlamNode::odomThreadFunc, this);
@@ -589,6 +626,61 @@ void GicpSlamNode::onTwist(
 // Phase 0 instrumentation
 // ---------------------------------------------------------------------------
 
+void GicpSlamNode::onGroundTruth(const nav_msgs::msg::Odometry::ConstSharedPtr& msg) {
+    Eigen::Isometry3d pose;
+    tf2::fromMsg(msg->pose.pose, pose);
+    std::lock_guard<std::mutex> lk(gt_mutex_);
+    gt_buffer_.push(rclcpp::Time(msg->header.stamp), pose);
+}
+
+void GicpSlamNode::openDiagCsv() {
+    if (diag_csv_path_.empty()) {
+        return;
+    }
+    diag_csv_.open(diag_csv_path_, std::ios::out | std::ios::trunc);
+    if (!diag_csv_.is_open()) {
+        HB_WARN(this, "Could not open diagnostics CSV '{}'; per-scan diagnostics disabled.",
+                diag_csv_path_);
+        return;
+    }
+    diag_csv_ << "stamp,scan_dt_ms,drops,n_in,n_ds,t_gicp_ms,t_odom_ms,converged,iters,"
+                 "num_inliers,inlier_pct,cond,buf_lag_ms,lookup_miss,innov_t,innov_r,"
+                 "innov_x,innov_y,innov_yaw,dr_delta_t,dr_delta_r,mahal_d2,mahal_thr,passed,"
+                 "gate_failed,fallback,consec_fail,anchor_reset,anchor_age,anchor_reason,"
+                 "gt_valid,gt_dx,gt_dy,gt_dyaw,gt_dist,mo_x,mo_y,mo_yaw,init_state,"
+                 "prov_x,prov_y,prov_yaw\n";
+    diag_csv_.flush();
+    HB_INFO(this, "Writing per-scan lidar-odometry diagnostics to {}", diag_csv_path_);
+}
+
+void GicpSlamNode::writeDiagRow(const rclcpp::Time& stamp, double scan_dt_ms, size_t drops,
+                                double t_odom_ms) {
+    if (!diag_csv_.is_open()) {
+        return;
+    }
+    diag_csv_ << std::fixed << std::setprecision(6) << stamp.seconds() << ','
+              << std::setprecision(3) << scan_dt_ms << ',' << drops << ','
+              << diag_.n_in << ',' << diag_.n_ds << ','
+              << diag_.t_gicp_ms << ',' << t_odom_ms << ','
+              << (diag_.converged ? 1 : 0) << ',' << diag_.iterations << ','
+              << diag_.num_inliers << ',' << diag_.inlier_pct << ',' << diag_.condition << ','
+              << diag_.buf_lag_ms << ',' << (diag_.lookup_miss ? 1 : 0) << ','
+              << diag_.innov_t << ',' << diag_.innov_r << ','
+              << diag_.innov_x << ',' << diag_.innov_y << ',' << diag_.innov_yaw << ','
+              << diag_.dr_delta_t << ',' << diag_.dr_delta_r << ','
+              << diag_.mahal_d2 << ',' << diag_.mahal_thr << ','
+              << (diag_.passed ? 1 : 0) << ',' << diag_.gate_failed << ','
+              << diag_.fallback << ',' << diag_.consec_fail << ','
+              << (diag_.anchor_reset ? 1 : 0) << ','
+              << diag_.anchor_age << ',' << diag_.anchor_reason << ','
+              << (diag_.gt_valid ? 1 : 0) << ',' << diag_.gt_dx << ',' << diag_.gt_dy << ','
+              << diag_.gt_dyaw << ',' << diag_.gt_dist << ','
+              << diag_.mo_x << ',' << diag_.mo_y << ',' << diag_.mo_yaw << ','
+              << diag_.init_state << ','
+              << diag_.prov_x << ',' << diag_.prov_y << ',' << diag_.prov_yaw << '\n';
+    diag_csv_.flush();
+}
+
 void GicpSlamNode::reportPipelineHealthIfDue() {
     constexpr double kPeriod = 5.0;  // wall-clock reporting window [s]
 
@@ -656,6 +748,7 @@ void GicpSlamNode::onPointCloud(
         std::lock_guard<std::mutex> lk(odom_mutex_);
         if (pending_scan_) {
             ++instr_scan_drops_;  // overwrote an unprocessed scan (load-shed)
+            ++scan_drops_total_;  // monotonic, for the per-scan diagnostics delta
         }
         pending_scan_ = msg;
     }
@@ -784,14 +877,76 @@ void GicpSlamNode::processScan(
     // Anchor reset sub-steps are timed inside buildAnchorMap.
     if (!anchor_gicp_map_) {
         profile_scope("anchor_reset");
-        resetAnchor(scan_stamp, cloud_base);
+        resetAnchor(scan_stamp, cloud_base, AnchorReason::STARTUP);
         return;
     }
 
     // Per-scan GICP for lidar odometry output. Internal profile_scope calls
     // (odom_downsample, odom_preprocess, odom_gicp, odom_quality) appear as
     // sequential siblings in this profiler frame.
-    bool trigger_reanchor = processLidarOdometry(cloud_base, scan_stamp);
+    const auto t_odom0 = std::chrono::steady_clock::now();
+    // processLidarOdometry returns true only when it triggered a failure reset
+    // (5 consecutive quality-gate failures); the distance trigger is added below.
+    const bool failure_reanchor = processLidarOdometry(cloud_base, scan_stamp);
+    bool trigger_reanchor = failure_reanchor;
+
+    // Append one diagnostics row (no-op unless diag_csv_path is set). scan_dt and
+    // drops are derived here where the input-side counters are accessible; the
+    // remaining fields were populated by processLidarOdometry into diag_.
+    if (diag_csv_.is_open()) {
+        const double t_odom_ms = std::chrono::duration<double, std::milli>(
+            std::chrono::steady_clock::now() - t_odom0).count();
+        const double now_s   = scan_stamp.seconds();
+        const double scan_dt = (diag_last_scan_stamp_ > 0.0)
+            ? 1000.0 * (now_s - diag_last_scan_stamp_) : 0.0;
+        diag_last_scan_stamp_ = now_s;
+        size_t drops_now;
+        {
+            std::lock_guard<std::mutex> odom_lock(odom_mutex_);
+            drops_now = scan_drops_total_;
+        }
+        const size_t drops = drops_now - diag_last_drops_;
+        diag_last_drops_ = drops_now;
+
+        // Ground-truth drift: compare the (final) lidar-odom pose against the
+        // time-aligned truth pose. gt_align_ removes the constant offset between
+        // the two origins (captured on the first sample) so this is pure drift.
+        std::optional<Eigen::Isometry3d> gt_opt;
+        {
+            std::lock_guard<std::mutex> gt_lock(gt_mutex_);
+            gt_opt = gt_buffer_.lookup(scan_stamp);
+        }
+        if (gt_opt) {
+            if (!gt_aligned_) {
+                gt_align_   = last_lidar_odom_pose_ * gt_opt->inverse();
+                gt_aligned_ = true;
+            }
+            const Eigen::Isometry3d gt_in_odom = gt_align_ * (*gt_opt);
+            const Eigen::Isometry3d T_err = gt_in_odom.inverse() * last_lidar_odom_pose_;
+            diag_.gt_valid = true;
+            diag_.gt_dx    = T_err.translation().x();
+            diag_.gt_dy    = T_err.translation().y();
+            diag_.gt_dyaw  = std::atan2(T_err.linear()(1, 0), T_err.linear()(0, 0));
+            diag_.gt_dist  = T_err.translation().head<2>().norm();
+        }
+
+        // Map->odom correction (SLAM/localization layer) and init state. A healthy
+        // map->odom drifts slowly; a step here is the localization "fails badly"
+        // event, to be correlated with init-state / hypothesis changes.
+        {
+            std::lock_guard<std::mutex> tf_lock(tf_mutex_);
+            diag_.mo_x   = T_map_odom_.translation().x();
+            diag_.mo_y   = T_map_odom_.translation().y();
+            diag_.mo_yaw = std::atan2(T_map_odom_.linear()(1, 0), T_map_odom_.linear()(0, 0));
+            diag_.prov_x   = T_provisional_offset_.translation().x();
+            diag_.prov_y   = T_provisional_offset_.translation().y();
+            diag_.prov_yaw =
+                std::atan2(T_provisional_offset_.linear()(1, 0), T_provisional_offset_.linear()(0, 0));
+        }
+        diag_.init_state = static_cast<int>(init_state_.load());
+
+        writeDiagRow(scan_stamp, scan_dt, drops, t_odom_ms);
+    }
 
     // Publish the registered lidar frame in odom frame if there are subscribers.
     // last_lidar_odom_pose_ is always current: GICP result on success, or
@@ -836,10 +991,26 @@ void GicpSlamNode::processScan(
     profile_scope("slam_insert");
     current_leaf_map_->insert(*slam_frame, T_odom_anchor_.inverse() * last_lidar_odom_pose_);
 
-    // Re-anchor on overlap/geometry failure (from processLidarOdometry) or distance
+    // Graph nodes are created on travel distance (and on failure resets). Node
+    // creation rebuilds the anchor, so it supersedes an in-place refresh.
     if (!trigger_reanchor &&
         T_dr_now.translation().head<2>().norm() >= node_travel_distance_) {
         trigger_reanchor = true;
+    }
+
+    // In-place single-frame anchor refresh on accumulated rotation since the last
+    // anchor build. Restores registration overlap during in-place / slow turning
+    // (which never accrues the node travel distance) WITHOUT moving the anchor
+    // origin or creating a node, so the leaf map keeps accumulating across it and
+    // graph nodes stay distance-based with all rotation viewpoints. Done before
+    // finalizing the profiler so its anchor_refresh scope is captured.
+    if (!trigger_reanchor) {
+        const double rot_since_refresh = Eigen::AngleAxisd(
+            anchor_refresh_pose_.linear().transpose() *
+            last_lidar_odom_pose_.linear()).angle();
+        if (rot_since_refresh >= node_travel_angle_) {
+            refreshAnchorInPlace(cloud_base);
+        }
     }
 
     // Finalize the odom profiler before createNewNode so the node-creation
@@ -847,7 +1018,7 @@ void GicpSlamNode::processScan(
     flush_odom_prof();
 
     if (trigger_reanchor) {
-        createNewNode(scan_stamp, cloud_base);
+        createNewNode(scan_stamp, cloud_base, failure_reanchor);
     }
 
     {
@@ -860,6 +1031,84 @@ void GicpSlamNode::processScan(
 // Lidar odometry
 // ---------------------------------------------------------------------------
 
+GicpSlamNode::OdomGateResult GicpSlamNode::evaluateOdomGate(
+    const RegistrationResult& gicp,
+    const Eigen::Isometry3d& T_init,
+    const Info6d& sigma_dr_gate) const
+{
+    OdomGateResult out;
+
+    // Condition number of H (only valid when converged).
+    if (gicp.converged && gicp.num_inliers > 0) {
+        Eigen::SelfAdjointEigenSolver<Info6d> eigs(gicp.information,
+                                                    Eigen::EigenvaluesOnly);
+        const double min_eig = eigs.eigenvalues().minCoeff();
+        const double max_eig = eigs.eigenvalues().maxCoeff();
+        out.condition = (min_eig > 1e-10)
+            ? (max_eig / min_eig)
+            : std::numeric_limits<double>::infinity();
+    }
+
+    // --- Gate 1: convergence ---
+    out.passed = gicp.converged;
+    if (!out.passed) {
+        out.gate_failed = 1;
+        return out;
+    }
+
+    // --- Gate 2: minimum inliers ---
+    if (gicp.inlier_percent < odom_min_inlier_percent_) {
+        out.passed = false;
+        out.gate_failed = 2;
+        return out;
+    }
+
+    // --- Gate 3: H condition number ---
+    if (out.condition > max_condition_number_) {
+        out.passed = false;
+        out.gate_failed = 3;
+        return out;
+    }
+
+    // GICP covariance in anchor frame (no noise floor yet).
+    out.cov_anchor = lidar_utils::computeGicpCovariance(gicp, cov_scale_);
+
+    // --- Gate 4: Mahalanobis check vs dead-reckoning ---
+    // sigma_dr_gate accumulates since the last successful registration, matching
+    // the innovation window T_diff = T_init^-1 * T_gicp. Skip when near zero (the
+    // very first scan in a new window).
+    if (sigma_dr_gate.trace() > 1e-10) {
+        const Eigen::Isometry3d T_diff = T_init.inverse() * gicp.T_target_source;
+        const Pose6d delta = lidar_utils::isometryToPose(T_diff);
+
+        Info6d cov_anchor_with_floor = out.cov_anchor;
+        cov_anchor_with_floor += cov_noise_floor_.asDiagonal();
+
+        double D2;
+        if (mode_3d_) {
+            const Info6d S = cov_anchor_with_floor + sigma_dr_gate;
+            const Eigen::Map<const Eigen::Matrix<double, 6, 1>> d6(delta.data());
+            D2 = d6.transpose() * S.ldlt().solve(d6);
+        } else {
+            const Eigen::Matrix3d cov_gicp_3 =
+                lidar_utils::extractXYYawInfo(cov_anchor_with_floor);
+            const Eigen::Matrix3d sigma_dr_3 =
+                lidar_utils::extractXYYawInfo(sigma_dr_gate);
+            const Eigen::Matrix3d S = cov_gicp_3 + sigma_dr_3;
+            const Eigen::Vector3d d3(delta[kPoseIdxX], delta[kPoseIdxY], delta[kPoseIdxRZ]);
+            D2 = d3.transpose() * S.ldlt().solve(d3);
+        }
+
+        out.mahal_d2 = D2;
+        if (D2 > mahal_threshold_) {
+            out.passed = false;
+            out.gate_failed = 4;
+        }
+    }
+
+    return out;
+}
+
 bool GicpSlamNode::processLidarOdometry(
     const small_gicp::PointCloud::Ptr& cloud_base,
     const rclcpp::Time& stamp)
@@ -868,6 +1117,9 @@ bool GicpSlamNode::processLidarOdometry(
     // onPointCloud (which calls profile::push() before invoking this function).
 
     small_gicp::PointCloud::Ptr source_cloud = cloud_base;
+
+    diag_ = OdomDiag{};
+    diag_.n_in = cloud_base->size();
 
     profile_scope("odom_downsample");
     if (odom_frame_voxel_size_ > 0.0) {
@@ -882,6 +1134,7 @@ bool GicpSlamNode::processLidarOdometry(
     if (preprocessed->empty()) {
         return false;
     }
+    diag_.n_ds = preprocessed->size();
 
     // Look up the dead-reckoning pose at the scan capture time, and snapshot the
     // gate covariance, under dr_mutex_ (pose_buffer_/T_anchor_dr_/sigma_dr_gate_ are
@@ -899,6 +1152,7 @@ bool GicpSlamNode::processLidarOdometry(
             T_dr_at_scan = *T_dr_opt;
         } else {
             ++instr_lookup_miss_;
+            diag_.lookup_miss = true;
             const auto earliest = pose_buffer_.earliestStamp();
             if (earliest && stamp < *earliest) {
                 HB_WARN_THROTTLE(this, get_clock(), 5000,
@@ -920,6 +1174,9 @@ bool GicpSlamNode::processLidarOdometry(
             }
         }
         sigma_dr_gate_snap = sigma_dr_gate_;
+        if (const auto latest = pose_buffer_.latestStamp()) {
+            diag_.buf_lag_ms = 1000.0 * (stamp - *latest).seconds();
+        }
     }
 
     // Initial guess: last known pose (GICP result or DR estimate) + DR delta
@@ -931,6 +1188,8 @@ bool GicpSlamNode::processLidarOdometry(
     const Eigen::Isometry3d T_dr_delta =
         T_anchor_dr_at_last_odom_.inverse() * T_dr_at_scan;
     const Eigen::Isometry3d T_init = T_anchor_base_last * T_dr_delta;
+    diag_.dr_delta_t = T_dr_delta.translation().norm();
+    diag_.dr_delta_r = Eigen::AngleAxisd(T_dr_delta.linear()).angle();
 
     profile_scope("odom_gicp");
     small_gicp::RegistrationSetting setting;
@@ -939,86 +1198,81 @@ bool GicpSlamNode::processLidarOdometry(
     setting.max_iterations = odom_max_iter_;
     setting.num_threads = num_threads_;
 
-    const auto gicp = lidar_utils::registerRaw(
+    const auto t_gicp0 = std::chrono::steady_clock::now();
+    RegistrationResult gicp = lidar_utils::registerRaw(
         *anchor_gicp_map_, *preprocessed, T_init, setting);
+    diag_.t_gicp_ms = std::chrono::duration<double, std::milli>(
+        std::chrono::steady_clock::now() - t_gicp0).count();
 
     profile_scope("odom_quality");
-    // Condition number of H (only valid when converged)
-    double gicp_condition = 0.0;
-    if (gicp.converged && gicp.num_inliers > 0) {
-        Eigen::SelfAdjointEigenSolver<Info6d> eigs(gicp.information,
-                                                    Eigen::EigenvaluesOnly);
-        const double min_eig = eigs.eigenvalues().minCoeff();
-        const double max_eig = eigs.eigenvalues().maxCoeff();
-        gicp_condition = (min_eig > 1e-10)
-            ? (max_eig / min_eig)
-            : std::numeric_limits<double>::infinity();
+    OdomGateResult gate = evaluateOdomGate(gicp, T_init, sigma_dr_gate_snap);
+
+    // Two-stage fallback: when the single-stage registration fails the quality
+    // gate, retry with a coarse pass (larger cell map, wider correspondence
+    // distance) to recover a better alignment, then refine against the normal
+    // anchor map from the coarse result. Accept the refined result only if it
+    // passes the same gates, so the fallback rescues marginal-overlap matches
+    // without lowering the acceptance bar. Mirrors the loop-closure path.
+    if (!gate.passed && odom_two_stage_fallback_ && anchor_coarse_gicp_map_) {
+        small_gicp::RegistrationSetting coarse_setting;
+        coarse_setting.type = small_gicp::RegistrationSetting::VGICP;
+        coarse_setting.max_correspondence_distance = odom_coarse_corr_dist_;
+        coarse_setting.max_iterations = odom_coarse_max_iter_;
+        coarse_setting.num_threads = num_threads_;
+
+        const auto t_fb0 = std::chrono::steady_clock::now();
+        const auto coarse = lidar_utils::registerRaw(
+            *anchor_coarse_gicp_map_, *preprocessed, T_init, coarse_setting);
+        const auto refined = lidar_utils::registerRaw(
+            *anchor_gicp_map_, *preprocessed, coarse.T_target_source, setting);
+        diag_.t_gicp_ms += std::chrono::duration<double, std::milli>(
+            std::chrono::steady_clock::now() - t_fb0).count();
+
+        const OdomGateResult refined_gate =
+            evaluateOdomGate(refined, T_init, sigma_dr_gate_snap);
+        diag_.fallback = refined_gate.passed ? 2 : 1;
+        if (refined_gate.passed) {
+            gicp = refined;
+            gate = refined_gate;
+        }
     }
 
-    // --- Quality gate 1: convergence ---
-    bool passed = gicp.converged;
+    const double gicp_condition = gate.condition;
+    const Info6d cov_anchor     = gate.cov_anchor;
+    bool         passed         = gate.passed;
+    diag_.gate_failed   = gate.gate_failed;
+    diag_.mahal_d2      = gate.mahal_d2;
+    diag_.mahal_thr     = mahal_threshold_;
+    diag_.anchor_age    = anchor_age_;     // successful regs vs current anchor before this scan
+    diag_.anchor_reason = anchor_reason_;
+
+    // Diagnostics from the final (possibly fallback-refined) result. The
+    // innovation is the per-scan correction the lidar applies on top of DR.
+    {
+        const Eigen::Isometry3d innov = T_init.inverse() * gicp.T_target_source;
+        diag_.converged   = gicp.converged;
+        diag_.iterations  = gicp.iterations;
+        diag_.num_inliers = gicp.num_inliers;
+        diag_.inlier_pct  = gicp.inlier_percent;
+        diag_.condition   = gicp_condition;
+        diag_.innov_t     = innov.translation().norm();
+        diag_.innov_r     = Eigen::AngleAxisd(innov.linear()).angle();
+        diag_.innov_x     = innov.translation().x();
+        diag_.innov_y     = innov.translation().y();
+        diag_.innov_yaw   = std::atan2(innov.linear()(1, 0), innov.linear()(0, 0));
+    }
+
     if (!passed) {
-        HB_DEBUG(this, "[odom] GICP failed to converge.");
-    }
-
-    // --- Quality gate 2: minimum inliers ---
-    if (passed && gicp.inlier_percent < odom_min_inlier_percent_) {
-        passed = false;
-        HB_DEBUG(this, "[odom] insufficient GICP inlier percent: {:2} < {:2}",
-                 gicp.inlier_percent, odom_min_inlier_percent_);
-    }
-
-    // --- Quality gate 3: H condition number ---
-    if (passed && gicp_condition > max_condition_number_) {
-        passed = false;
-        HB_DEBUG(this, "[odom] GICP condition too large: {:2} > {:2}", gicp_condition,
-                 max_condition_number_);
-    }
-
-    // Compute GICP covariance in anchor frame (no noise floor yet).
-    // Used for the Mahalanobis gate below and then rotated to odom frame for publication.
-    Info6d cov_anchor = Info6d::Identity();
-    if (passed) {
-        cov_anchor = lidar_utils::computeGicpCovariance(gicp, cov_scale_);
-    }
-
-    // --- Quality gate 4: Mahalanobis check vs dead-reckoning ---
-    // sigma_dr_gate_ accumulates since the last successful registration (or
-    // anchor reset), matching the innovation window T_diff = T_init^-1 * T_gicp
-    // which is also measured since the last success.
-    // Skip if sigma_dr_gate_ is near zero (very first scan in a new window).
-    if (passed && sigma_dr_gate_snap.trace() > 1e-10) {
-        const Eigen::Isometry3d T_diff = T_init.inverse() * gicp.T_target_source;
-        const Pose6d delta = lidar_utils::isometryToPose(T_diff);
-
-        Info6d cov_anchor_with_floor = cov_anchor;
-        cov_anchor_with_floor += cov_noise_floor_.asDiagonal();
-
-        double D2;
-        if (mode_3d_) {
-            const Info6d S = cov_anchor_with_floor + sigma_dr_gate_snap;
-            const Eigen::Map<const Eigen::Matrix<double, 6, 1>> d6(delta.data());
-            D2 = d6.transpose() * S.ldlt().solve(d6);
-        } else {
-            const Eigen::Matrix3d cov_gicp_3 =
-                lidar_utils::extractXYYawInfo(cov_anchor_with_floor);
-            const Eigen::Matrix3d sigma_dr_3 =
-                lidar_utils::extractXYYawInfo(sigma_dr_gate_snap);
-            const Eigen::Matrix3d S = cov_gicp_3 + sigma_dr_3;
-            const Eigen::Vector3d d3(delta[kPoseIdxX], delta[kPoseIdxY], delta[kPoseIdxRZ]);
-            D2 = d3.transpose() * S.ldlt().solve(d3);
-        }
-
-        if (D2 > mahal_threshold_) {
-            passed = false;
-            HB_DEBUG(this, "[odom] Failed Mahalanobis check vs dead-reckoning: {:.2f} > {:.2f}",
-                     D2, mahal_threshold_);
-        }
+        HB_DEBUG(this, "[odom] quality gate {} failed (inlier {:.1f}%, cond {:.1f}).",
+                 gate.gate_failed, gicp.inlier_percent, gicp_condition);
     }
 
     T_anchor_dr_at_last_odom_ = T_dr_at_scan;
+    diag_.passed = passed;
     if (passed) {
         consecutive_failures_      = 0;
+        diag_.consec_fail          = 0;
+        ++anchor_age_;  // one more successful registration against the current anchor
 
         // Lidar odom pose in odom frame: T_odom_anchor * T_anchor_base_gicp
         last_lidar_odom_pose_ = T_odom_anchor_ * gicp.T_target_source;
@@ -1069,6 +1323,7 @@ bool GicpSlamNode::processLidarOdometry(
     } else {
         consecutive_failures_++;
         ++instr_odom_fail_;
+        diag_.consec_fail = consecutive_failures_;
 
         // Best estimate: last known pose + DR delta since then (same as T_init)
         last_lidar_odom_pose_ = T_odom_anchor_ * T_init;
@@ -1099,9 +1354,10 @@ bool GicpSlamNode::processLidarOdometry(
 
         if (consecutive_failures_ >= max_consecutive_failures_) {
             ++instr_anchor_reset_;  // Phase 0: drift-seam-inducing failure reset
+            diag_.anchor_reset = true;
             HB_WARN(this, "Anchor reset after {} consecutive failures.", consecutive_failures_);
             profile_scope("anchor_reset");
-            resetAnchor(stamp, cloud_base);
+            resetAnchor(stamp, cloud_base, AnchorReason::FAILURE);
             return true;
         }
     }
@@ -1109,12 +1365,22 @@ bool GicpSlamNode::processLidarOdometry(
     return false;
 }
 
-void GicpSlamNode::buildAnchorMap(const small_gicp::PointCloud& cloud_base)
+void GicpSlamNode::buildAnchorMap(const small_gicp::PointCloud& cloud_base,
+                                  const Eigen::Isometry3d& T_place)
 {
     profile_scope("anchor_downsample");
     auto downsampled = (num_threads_ > 1)
         ? small_gicp::voxelgrid_sampling_tbb(cloud_base, odom_anchor_voxel_size_)
         : small_gicp::voxelgrid_sampling(cloud_base, odom_anchor_voxel_size_);
+
+    // Place the frame within the anchor frame (Identity at reset; the current
+    // anchor-relative pose for an in-place refresh). Covariances are estimated
+    // after the transform, so they are correct in the anchor frame.
+    if (!T_place.isApprox(Eigen::Isometry3d::Identity())) {
+        for (auto& p : downsampled->points) {
+            p.head<3>() = T_place.linear() * p.head<3>() + T_place.translation();
+        }
+    }
 
     profile_scope("anchor_preprocess");
     auto preprocessed = lidar_utils::preprocessCloud(
@@ -1123,13 +1389,42 @@ void GicpSlamNode::buildAnchorMap(const small_gicp::PointCloud& cloud_base)
     profile_scope("anchor_build_map");
     anchor_gicp_map_ = lidar_utils::buildGicpMap(*preprocessed, odom_anchor_cell_size_);
 
+    // Coarse anchor map (larger cell) for the two-stage odom fallback. Built from
+    // the same preprocessed cloud, so the only added cost is the voxelmap build.
+    if (odom_two_stage_fallback_) {
+        anchor_coarse_gicp_map_ =
+            lidar_utils::buildGicpMap(*preprocessed, odom_coarse_cell_size_);
+    }
+
     HB_INFO(this, "Anchor map built.");
+}
+
+void GicpSlamNode::refreshAnchorInPlace(const small_gicp::PointCloud::Ptr& cloud_base)
+{
+    profile_scope("anchor_refresh");
+    // Rebuild the single-frame anchor from the current frame, placed at the
+    // robot's current pose within the (unchanged) anchor frame so the next
+    // registration's initial guess sits on the fresh frame. The anchor origin
+    // T_odom_anchor_, the leaf map, and all DR / node bookkeeping are untouched,
+    // so the graph node keeps accumulating across the refresh.
+    const Eigen::Isometry3d T_anchor_base = T_odom_anchor_.inverse() * last_lidar_odom_pose_;
+    buildAnchorMap(*cloud_base, T_anchor_base);
+
+    anchor_refresh_pose_  = last_lidar_odom_pose_;
+    consecutive_failures_ = 0;  // fresh target; do not carry stale failures
+    anchor_age_           = 0;
+    anchor_reason_        = static_cast<int>(AnchorReason::ROTATION);
 }
 
 void GicpSlamNode::resetAnchor(
     const rclcpp::Time& scan_stamp,
-    const small_gicp::PointCloud::Ptr& cloud_base)
+    const small_gicp::PointCloud::Ptr& cloud_base,
+    AnchorReason reason)
 {
+    // Track the new anchor's lifetime and cause for diagnostics.
+    anchor_age_    = 0;
+    anchor_reason_ = static_cast<int>(reason);
+
     // Re-express the DR state in the new anchor frame under dr_mutex_, since
     // pose_buffer_/T_anchor_dr_/sigma_dr_* are written concurrently by onTwist.
     // Distinguishes two miss cases:
@@ -1182,6 +1477,7 @@ void GicpSlamNode::resetAnchor(
         T_anchor_dr_at_last_merge_ = Eigen::Isometry3d::Identity();
         T_anchor_dr_at_last_odom_  = Eigen::Isometry3d::Identity();
         last_lidar_odom_pose_      = T_odom_anchor_;
+        anchor_refresh_pose_       = T_odom_anchor_;  // rotation tracker starts here
         sigma_dr_                  = Info6d::Zero();
         sigma_dr_gate_             = Info6d::Zero();
     }
@@ -1191,6 +1487,7 @@ void GicpSlamNode::resetAnchor(
     current_leaf_map_           = lidar_utils::makeVoxelMap(
         slam_map_voxel_size_, slam_frame_voxel_size_ * slam_frame_voxel_size_);
     anchor_gicp_map_.reset();
+    anchor_coarse_gicp_map_.reset();
     consecutive_failures_ = 0;
 
     // Seed the leaf map with the first pre-voxelized frame for node accumulation.
@@ -1222,7 +1519,8 @@ void GicpSlamNode::resetAnchor(
 
 void GicpSlamNode::createNewNode(
     const rclcpp::Time& scan_stamp,
-    const small_gicp::PointCloud::Ptr& cloud_base)
+    const small_gicp::PointCloud::Ptr& cloud_base,
+    bool failure_triggered)
 {
     if (!current_leaf_map_ || current_leaf_map_->flat_voxels.empty()) {
         HB_WARN(this, "Skipping node creation: leaf map is empty.");
@@ -1289,6 +1587,23 @@ void GicpSlamNode::createNewNode(
         const bool     has_prev = graph_->nodeCount() > 0;
         const uint64_t prev_id  = has_prev ? graph_->latestNodeId() : 0;
 
+        // Odom-frame anchor origin of the previous node (before it is overwritten
+        // below). The inter-node odometry edge delta is the displacement between
+        // consecutive node origins, computed directly here so it stays consistent
+        // with node placement even when T_odom_anchor_ moved between nodes (e.g. a
+        // failure reset or an in-place rotation refresh). Also used for diagnostics.
+        const Eigen::Isometry3d prev_node_anchor_odom = latest_node_anchor_odom_pose_;
+        const bool diag_node = diag_csv_.is_open();
+        Eigen::Isometry3d diag_prev_pose_pre = Eigen::Isometry3d::Identity();
+        Eigen::Isometry3d diag_mo_pre        = Eigen::Isometry3d::Identity();
+        if (diag_node) {
+            if (has_prev) {
+                diag_prev_pose_pre = lidar_utils::poseToIsometry(*graph_->getNode(prev_id).pose);
+            }
+            std::lock_guard<std::mutex> tf_lock(tf_mutex_);
+            diag_mo_pre = T_map_odom_;
+        }
+
         latest_node_anchor_odom_pose_ = T_odom_anchor_;
 
         new_id          = graph_->addNode(
@@ -1297,12 +1612,19 @@ void GicpSlamNode::createNewNode(
         latest_node_id_ = new_id;
         has_any_node_   = true;
 
-        // Single lidar odometry edge from node_{N-1} to node_N. Uses the GICP-based
-        // delta and covariance saved at node_{N-1} creation. When GICP failed during
-        // that anchor period the saved covariance degrades to the DR covariance,
-        // reflecting the reduced certainty of the dead-reckoning fallback estimate.
+        const Eigen::Isometry3d diag_new_pose_pre =
+            lidar_utils::poseToIsometry(*graph_->getNode(new_id).pose);
+        double diag_edge_t = 0.0, diag_edge_r = 0.0;
+        int    diag_edge_src = 0;  // 0 none, 1 GICP, 2 DR-fallback
+
+        // Single lidar odometry edge from node_{N-1} to node_N. The delta is the
+        // odom-frame displacement between the two node origins (previous node's
+        // anchor pose to this node's anchor pose), so it matches where the node was
+        // placed regardless of any anchor moves between creations. The covariance
+        // provenance (GICP vs DR fallback) is saved at node_{N-1} creation.
         if (has_prev && has_prev_node_lidar_odom_) {
-            Pose6d delta = lidar_utils::isometryToPose(prev_node_lidar_odom_delta_);
+            const Eigen::Isometry3d edge_delta = prev_node_anchor_odom.inverse() * T_odom_anchor_;
+            Pose6d delta = lidar_utils::isometryToPose(edge_delta);
             if (!mode_3d_) {
                 delta = lidar_utils::flatten2d(delta);
             }
@@ -1321,6 +1643,10 @@ void GicpSlamNode::createNewNode(
 
             graph_->addOdometryEdge(prev_id, new_id, delta, information);
 
+            diag_edge_t   = edge_delta.translation().head<2>().norm();
+            diag_edge_r   = std::abs(Eigen::AngleAxisd(edge_delta.linear()).angle());
+            diag_edge_src = prev_node_lidar_odom_from_gicp_ ? 1 : 2;
+
             // Phase 0: flag the provenance of this odometry constraint. A
             // DR-fallback edge marks an anchor period with no successful GICP --
             // a drift seam the live subgraph cannot internally correct.
@@ -1328,12 +1654,9 @@ void GicpSlamNode::createNewNode(
                     prev_node_lidar_odom_from_gicp_ ? "GICP" : "DR-fallback");
         }
 
-        // Save delta and covariance for the edge to the next node; must precede
-        // resetAnchor() which changes both T_odom_anchor_ and sigma_dr_.
-        prev_node_lidar_odom_delta_ = T_odom_anchor_.inverse() * last_lidar_odom_pose_;
-        if (!mode_3d_) {
-            prev_node_lidar_odom_delta_ = lidar_utils::flatten2d(prev_node_lidar_odom_delta_);
-        }
+        // Save the covariance (and its provenance) for the edge to the next node;
+        // must precede resetAnchor() which changes sigma_dr_. The edge delta itself
+        // is no longer deferred -- it is computed from the node origins above.
         prev_node_lidar_odom_cov_   =
             has_lidar_odom_cov_ ? last_lidar_odom_cov_anchor_ : sigma_dr_snapshot;
         prev_node_lidar_odom_from_gicp_ = has_lidar_odom_cov_;
@@ -1357,6 +1680,48 @@ void GicpSlamNode::createNewNode(
 
         HB_INFO(this, "Node {} created  (nodes: {}  edges: {}  temp: {})",
                 new_id, graph_->nodeCount(), graph_->edgeCount(), graph_->tempNodeCount());
+
+        if (diag_node) {
+            // optimize() shift of the new and previous nodes (how far the graph
+            // moved them from where odometry placed them).
+            const Eigen::Isometry3d new_post =
+                lidar_utils::poseToIsometry(*graph_->getNode(new_id).pose);
+            const double new_dt = (new_post.translation() - diag_new_pose_pre.translation())
+                                      .head<2>().norm();
+            const double new_dr = std::abs(Eigen::AngleAxisd(
+                diag_new_pose_pre.linear().transpose() * new_post.linear()).angle());
+            double prev_dt = 0.0, prev_dr = 0.0;
+            if (has_prev && graph_->hasNode(prev_id)) {
+                const Eigen::Isometry3d prev_post =
+                    lidar_utils::poseToIsometry(*graph_->getNode(prev_id).pose);
+                prev_dt = (prev_post.translation() - diag_prev_pose_pre.translation())
+                              .head<2>().norm();
+                prev_dr = std::abs(Eigen::AngleAxisd(
+                    diag_prev_pose_pre.linear().transpose() * prev_post.linear()).angle());
+            }
+            // map->odom jump produced by this node creation.
+            Eigen::Isometry3d mo_post;
+            { std::lock_guard<std::mutex> tf_lock(tf_mutex_); mo_post = T_map_odom_; }
+            const double mo_dt = (mo_post.translation() - diag_mo_pre.translation())
+                                     .head<2>().norm();
+            const double mo_dr = std::abs(Eigen::AngleAxisd(
+                diag_mo_pre.linear().transpose() * mo_post.linear()).angle());
+            // Anchor displacement since the previous node (a DR failure-seam moves
+            // T_odom_anchor_ between nodes; should otherwise match the odom edge).
+            const Eigen::Isometry3d anchor_delta =
+                prev_node_anchor_odom.inverse() * T_odom_anchor_;
+            const double anchor_dt = anchor_delta.translation().head<2>().norm();
+            const double anchor_dr = std::abs(Eigen::AngleAxisd(anchor_delta.linear()).angle());
+            const char* src = diag_edge_src == 1 ? "GICP" : (diag_edge_src == 2 ? "DR" : "none");
+
+            HB_INFO(this,
+                "Node {} diag: optimize shift new {:.3f}m/{:.3f}rad prev[{}] {:.3f}m/{:.3f}rad | "
+                "odom edge {:.3f}m/{:.3f}rad ({}) | anchor moved since prev node "
+                "{:.3f}m/{:.3f}rad | map->odom jump {:.3f}m/{:.3f}rad | init_state {}",
+                new_id, new_dt, new_dr, prev_id, prev_dt, prev_dr,
+                diag_edge_t, diag_edge_r, src, anchor_dt, anchor_dr, mo_dt, mo_dr,
+                static_cast<int>(init_state_.load()));
+        }
     }
 
     // Enqueue loop closure work. Done after optimization so the LC thread sees
@@ -1378,7 +1743,8 @@ void GicpSlamNode::createNewNode(
     // anchor_reset sub-steps (slam_seed, anchor_downsample, anchor_preprocess,
     // anchor_build_map) appear as siblings in this profiler frame.
     profile_scope("anchor_reset");
-    resetAnchor(scan_stamp, cloud_base);
+    resetAnchor(scan_stamp, cloud_base,
+                failure_triggered ? AnchorReason::FAILURE : AnchorReason::NODE);
 
     profile::pop();
     profile::finalize();

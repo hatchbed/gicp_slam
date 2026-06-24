@@ -207,6 +207,7 @@ RegistrationResult registerRaw(
     out.T_target_source = r.T_target_source;
     out.information     = r.H;
     out.converged       = r.converged;
+    out.iterations      = r.iterations;
     out.num_inliers     = r.num_inliers;
     out.inlier_percent  = source.size() > 0 ? (100.0 * r.num_inliers) / source.size() : 0.0;
     out.error           = r.num_inliers > 0 ? r.error / r.num_inliers

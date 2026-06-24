@@ -92,6 +92,7 @@ struct RegistrationResult {
     // 6x6 information matrix from the GICP Hessian (H = J^T * J)
     Info6d information = Info6d::Zero();
     bool converged = false;
+    size_t iterations = 0;
     size_t num_inliers = 0;
     double inlier_percent = 0.0;
     double error = 0.0;
