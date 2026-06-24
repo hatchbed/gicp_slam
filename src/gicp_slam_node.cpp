@@ -98,8 +98,23 @@ void GicpSlamNode::onInit() {
                    "Minimum rotation [rad] between frames merged into the local map")
                    .min(0.0).max(M_PI).dynamic().declare();
     params_->param(&node_travel_distance_, "node_travel_distance", 3.0,
-                   "XY travel from anchor start required to create a new graph node [m]")
+                   "Max XY travel from the last node before a new graph node is created [m]. "
+                   "Upper bound on node spacing; measured in the continuous odom frame so it "
+                   "is unaffected by anchor moves (failure resets / rotation refreshes).")
                    .min(0.1).max(20.0).dynamic().declare();
+    params_->param(&node_min_travel_distance_, "node_min_travel_distance", 1.0,
+                   "Min XY travel since the last leaf reset for a node to be worth creating [m]. "
+                   "A node is cut at node_travel_distance only after at least this much travel, "
+                   "and a failure reset finalizes its leaf into a seam node only if the leaf's "
+                   "non-smeared travel reached this; shorter leaves are discarded. Must be < "
+                   "node_travel_distance.")
+                   .min(0.0).max(20.0).dynamic().declare();
+    params_->param(&leaf_require_registration_, "leaf_require_registration", true,
+                   "Only accumulate frames into the leaf submap whose pose came from a passed "
+                   "GICP registration, so the submap stays non-smeared (no dead-reckoned frames). "
+                   "On failure the leaf stops growing (coverage gap) instead of accumulating "
+                   "smeared frames; makes the failure-seam node min-travel test meaningful.")
+                   .dynamic().declare();
     params_->param(&node_travel_angle_, "node_travel_angle", 0.5,
                    "Accumulated rotation since the last anchor build that triggers an "
                    "in-place single-frame anchor refresh [rad]. Restores registration "
@@ -885,10 +900,11 @@ void GicpSlamNode::processScan(
     // (odom_downsample, odom_preprocess, odom_gicp, odom_quality) appear as
     // sequential siblings in this profiler frame.
     const auto t_odom0 = std::chrono::steady_clock::now();
-    // processLidarOdometry returns true only when it triggered a failure reset
-    // (5 consecutive quality-gate failures); the distance trigger is added below.
-    const bool failure_reanchor = processLidarOdometry(cloud_base, scan_stamp);
-    bool trigger_reanchor = failure_reanchor;
+    // processLidarOdometry returns true only when 5 consecutive quality-gate
+    // failures request a failure reset; the rebuild itself is handled below so it
+    // can first decide whether to finalize the leaf into a seam node. The normal
+    // distance-based node trigger is evaluated further down.
+    const bool failure_reset_requested = processLidarOdometry(cloud_base, scan_stamp);
 
     // Append one diagnostics row (no-op unless diag_csv_path is set). scan_dt and
     // drops are derived here where the input-side counters are accessible; the
@@ -960,6 +976,39 @@ void GicpSlamNode::processScan(
         lidar_frame_pub_->publish(cloud_odom);
     }
 
+    // Failure reset (5 consecutive quality-gate failures): the single-frame anchor
+    // is stale. Before discarding the accumulated leaf, decide whether its
+    // non-smeared travel (reset reference -> last good frame) is worth finalizing
+    // into a seam node. This preserves a good submap across the seam and bounds how
+    // much a failure poisons the graph; sub-min leaves are discarded as before.
+    // Handled here (not in processScan's normal tail) so the frame-distance gate
+    // below cannot drop it, and so createNewNode/resetAnchor live in one place.
+    if (failure_reset_requested) {
+        const double leaf_travel = (reset_travel_ref_.inverse() * leaf_extent_pose_)
+                                       .translation().head<2>().norm();
+        const bool make_seam =
+            node_min_travel_distance_ > 0.0 &&
+            leaf_travel >= node_min_travel_distance_ &&
+            current_leaf_map_ && !current_leaf_map_->flat_voxels.empty();
+
+        if (make_seam) {
+            // createNewNode finalizes the leaf and rebuilds the anchor (resetAnchor
+            // with AnchorReason::FAILURE) at its end. It runs its own profiler frame,
+            // so finalize the odom profiler first.
+            flush_odom_prof();
+            createNewNode(scan_stamp, cloud_base, /*failure_triggered=*/true);
+        } else {
+            // Sub-min content: discard the leaf and rebuild the anchor (legacy
+            // behavior). The profile_scope lands in the still-active odom frame.
+            profile_scope("anchor_reset");
+            resetAnchor(scan_stamp, cloud_base, AnchorReason::FAILURE);
+        }
+
+        std::lock_guard<std::mutex> dr_lock(dr_mutex_);
+        pose_buffer_.expireBefore(scan_stamp - rclcpp::Duration::from_seconds(1.0));
+        return;
+    }
+
     // Frame accumulation gate: skip frames where the robot hasn't moved enough.
     // Snapshot T_anchor_dr_ once under dr_mutex_ and reuse it for the gate and the
     // re-anchor distance check below.
@@ -979,22 +1028,37 @@ void GicpSlamNode::processScan(
     }
     T_anchor_dr_at_last_merge_ = T_dr_now;
 
-    // Insert frame into leaf voxelmap in anchor-local frame using the best
-    // available pose estimate: GICP result on success, or last GICP + DR delta
-    // on failure. Pre-voxelize to limit same-frame point density per cell,
-    // preserving per-cell capacity for multi-frame viewpoint accumulation.
-    profile_scope("slam_downsample");
-    auto slam_frame = (num_threads_ > 1)
-        ? small_gicp::voxelgrid_sampling_tbb(*cloud_base, slam_frame_voxel_size_)
-        : small_gicp::voxelgrid_sampling(*cloud_base, slam_frame_voxel_size_);
+    // Insert frame into leaf voxelmap in anchor-local frame using the best pose
+    // estimate. When leaf_require_registration_ the insert is gated on a passed
+    // registration so the submap stays non-smeared (no dead-reckoned frames): on a
+    // failure the leaf simply stops growing (coverage gap) rather than accumulating
+    // a smeared frame, which also makes the seam-node min-travel test meaningful.
+    // leaf_extent_pose_ tracks the odom pose of the last frame actually inserted.
+    // Pre-voxelize to limit same-frame point density per cell, preserving per-cell
+    // capacity for multi-frame viewpoint accumulation.
+    if (!leaf_require_registration_ || last_scan_registered_) {
+        profile_scope("slam_downsample");
+        auto slam_frame = (num_threads_ > 1)
+            ? small_gicp::voxelgrid_sampling_tbb(*cloud_base, slam_frame_voxel_size_)
+            : small_gicp::voxelgrid_sampling(*cloud_base, slam_frame_voxel_size_);
 
-    profile_scope("slam_insert");
-    current_leaf_map_->insert(*slam_frame, T_odom_anchor_.inverse() * last_lidar_odom_pose_);
+        profile_scope("slam_insert");
+        current_leaf_map_->insert(*slam_frame, T_odom_anchor_.inverse() * last_lidar_odom_pose_);
+        leaf_extent_pose_ = last_lidar_odom_pose_;
+    }
 
-    // Graph nodes are created on travel distance (and on failure resets). Node
-    // creation rebuilds the anchor, so it supersedes an in-place refresh.
-    if (!trigger_reanchor &&
-        T_dr_now.translation().head<2>().norm() >= node_travel_distance_) {
+    // Bounded node spacing (see LOAD_ROBUSTNESS_FOLLOWUPS.md item 3). Cut a node
+    // when travel since the last node reaches the max bound AND travel since the
+    // last leaf reset reaches the min bound, so every node carries >= min content
+    // and spacing is bounded near max regardless of anchor moves between nodes.
+    // Both distances are net displacement in the continuous odom frame.
+    bool trigger_reanchor = false;
+    const double dist_from_node = (node_travel_ref_.inverse() * last_lidar_odom_pose_)
+                                      .translation().head<2>().norm();
+    const double dist_from_reset = (reset_travel_ref_.inverse() * last_lidar_odom_pose_)
+                                       .translation().head<2>().norm();
+    if (dist_from_node >= node_travel_distance_ &&
+        dist_from_reset >= node_min_travel_distance_) {
         trigger_reanchor = true;
     }
 
@@ -1018,7 +1082,8 @@ void GicpSlamNode::processScan(
     flush_odom_prof();
 
     if (trigger_reanchor) {
-        createNewNode(scan_stamp, cloud_base, failure_reanchor);
+        // Distance-triggered node; failure-triggered nodes are handled above.
+        createNewNode(scan_stamp, cloud_base, /*failure_triggered=*/false);
     }
 
     {
@@ -1269,6 +1334,7 @@ bool GicpSlamNode::processLidarOdometry(
 
     T_anchor_dr_at_last_odom_ = T_dr_at_scan;
     diag_.passed = passed;
+    last_scan_registered_ = passed;
     if (passed) {
         consecutive_failures_      = 0;
         diag_.consec_fail          = 0;
@@ -1356,8 +1422,9 @@ bool GicpSlamNode::processLidarOdometry(
             ++instr_anchor_reset_;  // Phase 0: drift-seam-inducing failure reset
             diag_.anchor_reset = true;
             HB_WARN(this, "Anchor reset after {} consecutive failures.", consecutive_failures_);
-            profile_scope("anchor_reset");
-            resetAnchor(stamp, cloud_base, AnchorReason::FAILURE);
+            // The anchor rebuild is deferred to processScan, which first decides
+            // whether the accumulated (non-smeared) leaf is worth finalizing into a
+            // seam node before discarding it. Returning true signals that request.
             return true;
         }
     }
@@ -1489,6 +1556,19 @@ void GicpSlamNode::resetAnchor(
     anchor_gicp_map_.reset();
     anchor_coarse_gicp_map_.reset();
     consecutive_failures_ = 0;
+    last_scan_registered_ = false;
+
+    // The fresh leaf starts at the new anchor origin: the since-reset (min-distance)
+    // reference and the leaf's non-smeared extent both begin here. The last-node
+    // (max-distance) reference is only re-based when a node is actually created, so
+    // a failure reset that creates no node does NOT reset it -- travel toward the
+    // next node keeps accumulating across the seam. STARTUP has no prior node, so it
+    // seeds both references. createNewNode re-bases node_travel_ref_ after its reset.
+    reset_travel_ref_ = T_odom_anchor_;
+    leaf_extent_pose_ = T_odom_anchor_;
+    if (reason == AnchorReason::STARTUP) {
+        node_travel_ref_ = T_odom_anchor_;
+    }
 
     // Seed the leaf map with the first pre-voxelized frame for node accumulation.
     small_gicp::PointCloud::Ptr slam_frame;
@@ -1713,13 +1793,17 @@ void GicpSlamNode::createNewNode(
             const double anchor_dt = anchor_delta.translation().head<2>().norm();
             const double anchor_dr = std::abs(Eigen::AngleAxisd(anchor_delta.linear()).angle());
             const char* src = diag_edge_src == 1 ? "GICP" : (diag_edge_src == 2 ? "DR" : "none");
+            // Leaf non-smeared travel finalized into this node (reset reference ->
+            // last inserted frame). Confirms every node carries >= node_min_travel.
+            const double leaf_travel = (reset_travel_ref_.inverse() * leaf_extent_pose_)
+                                           .translation().head<2>().norm();
 
             HB_INFO(this,
                 "Node {} diag: optimize shift new {:.3f}m/{:.3f}rad prev[{}] {:.3f}m/{:.3f}rad | "
-                "odom edge {:.3f}m/{:.3f}rad ({}) | anchor moved since prev node "
-                "{:.3f}m/{:.3f}rad | map->odom jump {:.3f}m/{:.3f}rad | init_state {}",
+                "odom edge {:.3f}m/{:.3f}rad ({}) | leaf travel {:.3f}m | anchor moved since "
+                "prev node {:.3f}m/{:.3f}rad | map->odom jump {:.3f}m/{:.3f}rad | init_state {}",
                 new_id, new_dt, new_dr, prev_id, prev_dt, prev_dr,
-                diag_edge_t, diag_edge_r, src, anchor_dt, anchor_dr, mo_dt, mo_dr,
+                diag_edge_t, diag_edge_r, src, leaf_travel, anchor_dt, anchor_dr, mo_dt, mo_dr,
                 static_cast<int>(init_state_.load()));
         }
     }
@@ -1745,6 +1829,11 @@ void GicpSlamNode::createNewNode(
     profile_scope("anchor_reset");
     resetAnchor(scan_stamp, cloud_base,
                 failure_triggered ? AnchorReason::FAILURE : AnchorReason::NODE);
+
+    // Re-base the last-node (max-distance) reference: a node was just created at the
+    // new anchor origin, so the next node's travel is measured from here. resetAnchor
+    // already re-based the since-reset reference; both now coincide at this origin.
+    node_travel_ref_ = T_odom_anchor_;
 
     profile::pop();
     profile::finalize();

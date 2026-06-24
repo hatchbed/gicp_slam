@@ -288,8 +288,10 @@ private:
 
     double frame_min_distance_   = 0.1;    // min XY travel between accumulated frames [m]
     double frame_min_angle_      = 0.524;  // min rotation between accumulated frames [rad]
-    double node_travel_distance_ = 3.0;    // XY travel from anchor start to create a node [m]
+    double node_travel_distance_ = 3.0;    // max XY travel from last node to create a node [m]
+    double node_min_travel_distance_ = 1.0;  // min XY travel for a node to be worth creating [m]
     double node_travel_angle_    = 0.5;    // rotation since anchor build -> in-place refresh [rad]
+    bool   leaf_require_registration_ = true;  // only insert passed-GICP frames into the leaf
     int    num_threads_ = 4;
 
     // Odom path: anchor GaussianVoxelMap built once per reset directly from raw frame
@@ -574,6 +576,25 @@ private:
     // success for the GICP initial guess. Reset to Identity on anchor reset.
     Eigen::Isometry3d T_anchor_dr_at_last_odom_ = Eigen::Isometry3d::Identity();
 
+    // True when the most recent scan passed the odom quality gate. Set by
+    // processLidarOdometry; gates leaf insertion when leaf_require_registration_.
+    bool last_scan_registered_ = false;
+
+    // Bounded node-spacing references, both in the continuous odom frame so they are
+    // robust to anchor moves (failure resets, in-place rotation refreshes) between
+    // nodes. See LOAD_ROBUSTNESS_FOLLOWUPS.md item 3.
+    //   node_travel_ref_  -- odom pose at the last node creation; reset only on node
+    //                        creation. Drives the max-distance term (node_travel_distance_).
+    //   reset_travel_ref_ -- odom pose at the last leaf reset (failure OR node); reset
+    //                        on every anchor reset. Drives the min-distance term
+    //                        (node_min_travel_distance_) during travel.
+    //   leaf_extent_pose_ -- odom pose of the most recent frame inserted into the leaf
+    //                        (the leaf's non-smeared extent when leaf_require_registration_).
+    //                        Used to test whether a failure-reset leaf is worth a seam node.
+    Eigen::Isometry3d node_travel_ref_  = Eigen::Isometry3d::Identity();
+    Eigen::Isometry3d reset_travel_ref_ = Eigen::Isometry3d::Identity();
+    Eigen::Isometry3d leaf_extent_pose_ = Eigen::Isometry3d::Identity();
+
     // Anchor odom pose stored at the most recent SLAM node creation.
     // Used with the optimized node pose to recover T_map_odom_ after optimization.
     Eigen::Isometry3d latest_node_anchor_odom_pose_ = Eigen::Isometry3d::Identity();
@@ -588,8 +609,9 @@ private:
     // dr_mutex_ is a leaf lock: never held across GICP/buildAnchorMap, and never
     // held while acquiring graph_mutex_. Worker-private odom state (T_odom_anchor_,
     // last_lidar_odom_pose_, current_leaf_map_, anchor_gicp_map_,
-    // consecutive_failures_, the *_at_last_* poses) is touched only by the worker
-    // and needs no lock.
+    // consecutive_failures_, last_scan_registered_, node_travel_ref_,
+    // reset_travel_ref_, leaf_extent_pose_, the *_at_last_* poses) is touched only by
+    // the worker and needs no lock.
     std::mutex                dr_mutex_;
     geometry_msgs::msg::Twist last_twist_;
     rclcpp::Time              last_twist_stamp_;
