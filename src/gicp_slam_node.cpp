@@ -244,6 +244,15 @@ void GicpSlamNode::onInit() {
                    "Min rotation change [rad] in initial guess before retrying a "
                    "failed loop closure between the same node pair")
                    .min(0.01).max(M_PI).dynamic().declare();
+    params_->param(&lc_max_heading_correction_, "lc_max_heading_correction", 0.26,
+                   "Max relative-heading correction [rad] an accepted loop closure may "
+                   "introduce vs the graph-pose initial guess. Odom heading is trusted, "
+                   "so a larger correction marks a high-inlier wrong match. <=0 disables.")
+                   .min(0.0).max(M_PI).dynamic().declare();
+    params_->param(&lc_max_trans_correction_, "lc_max_trans_correction", 0.0,
+                   "Max translation correction [m] an accepted loop closure may introduce "
+                   "vs the graph-pose initial guess. <=0 disables.")
+                   .min(0.0).max(50.0).dynamic().declare();
     params_->param(&lc_coarse_cell_size_, "lc_coarse_cell_size", 1.0,
                    "Coarse loop closure GaussianVoxelMap cell size [m]")
                    .min(0.1).max(5.0).declare();
@@ -663,7 +672,7 @@ void GicpSlamNode::openDiagCsv() {
                  "innov_x,innov_y,innov_yaw,dr_delta_t,dr_delta_r,mahal_d2,mahal_thr,passed,"
                  "gate_failed,fallback,consec_fail,anchor_reset,anchor_age,anchor_reason,"
                  "gt_valid,gt_dx,gt_dy,gt_dyaw,gt_dist,mo_x,mo_y,mo_yaw,init_state,"
-                 "prov_x,prov_y,prov_yaw\n";
+                 "prov_x,prov_y,prov_yaw,lc_rejected\n";
     diag_csv_.flush();
     HB_INFO(this, "Writing per-scan lidar-odometry diagnostics to {}", diag_csv_path_);
 }
@@ -692,7 +701,8 @@ void GicpSlamNode::writeDiagRow(const rclcpp::Time& stamp, double scan_dt_ms, si
               << diag_.gt_dyaw << ',' << diag_.gt_dist << ','
               << diag_.mo_x << ',' << diag_.mo_y << ',' << diag_.mo_yaw << ','
               << diag_.init_state << ','
-              << diag_.prov_x << ',' << diag_.prov_y << ',' << diag_.prov_yaw << '\n';
+              << diag_.prov_x << ',' << diag_.prov_y << ',' << diag_.prov_yaw << ','
+              << diag_.lc_rejected << '\n';
     diag_csv_.flush();
 }
 
@@ -923,6 +933,10 @@ void GicpSlamNode::processScan(
         }
         const size_t drops = drops_now - diag_last_drops_;
         diag_last_drops_ = drops_now;
+
+        // Cumulative count of loop closures blocked by the consistency gate (LC
+        // thread). A step between rows marks a blocked closure near that scan.
+        diag_.lc_rejected = lc_rejected_count_.load(std::memory_order_relaxed);
 
         // Ground-truth drift: compare the (final) lidar-odom pose against the
         // time-aligned truth pose. gt_align_ removes the constant offset between
@@ -1889,6 +1903,25 @@ void GicpSlamNode::createStartupProvisionalNode(
     }
 }
 
+bool GicpSlamNode::loopClosureCorrectionOk(const Eigen::Isometry3d& init_guess,
+                                           const Eigen::Isometry3d& refined,
+                                           double& rot_corr, double& trans_corr) const {
+    // The correction the loop closure introduces relative to what the graph
+    // already believes (init_guess and refined are both T_target_source for the
+    // same candidate pair). AngleAxis angle equals the yaw magnitude in 2D mode.
+    const Eigen::Isometry3d corr = init_guess.inverse() * refined;
+    rot_corr   = Eigen::AngleAxisd(corr.rotation()).angle();
+    trans_corr = corr.translation().head<2>().norm();
+
+    if (lc_max_heading_correction_ > 0.0 && rot_corr > lc_max_heading_correction_) {
+        return false;
+    }
+    if (lc_max_trans_correction_ > 0.0 && trans_corr > lc_max_trans_correction_) {
+        return false;
+    }
+    return true;
+}
+
 void GicpSlamNode::lcThreadFunc() {
     size_t lc_batch_count = 0;
 
@@ -2031,6 +2064,28 @@ void GicpSlamNode::lcThreadFunc() {
             }
 
             if (result) {
+                // Consistency gate: reject a high-inlier match whose implied
+                // correction is grossly inconsistent with the trusted live odom
+                // (measured vs the original graph-pose guess snap.init_T, not the
+                // coarse-refined fine_init_T, since the coarse stage can itself
+                // introduce the bogus rotation). This guards against a wrong,
+                // rotated match in repetitive geometry snapping the whole graph.
+                double rot_corr = 0.0, trans_corr = 0.0;
+                if (!loopClosureCorrectionOk(snap.init_T, result->T_target_source,
+                                             rot_corr, trans_corr)) {
+                    HB_WARN(this,
+                            "Rejected loop closure node {} -> {}: correction rot {:.1f} deg / "
+                            "trans {:.2f} m exceeds bound (rot<={:.1f} deg, trans<={:.2f} m) "
+                            "despite {:.1f}% inliers -- likely a wrong match in repetitive "
+                            "geometry",
+                            new_id, snap.id, rot_corr * 180.0 / M_PI, trans_corr,
+                            lc_max_heading_correction_ * 180.0 / M_PI, lc_max_trans_correction_,
+                            result->inlier_percent);
+                    lc_rejected_count_.fetch_add(1, std::memory_order_relaxed);
+                    graph_->recordLoopClosureAttempt(new_id, snap.id, snap.init_T);
+                    continue;
+                }
+
                 // T_target_source = T_cand_new; delta = T_new_cand (from=new, to=cand)
                 Pose6d delta =
                     lidar_utils::isometryToPose(result->T_target_source.inverse());

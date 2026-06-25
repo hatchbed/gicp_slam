@@ -191,6 +191,18 @@ private:
     // lock, then re-acquires graph_mutex_ to write results.
     void lcThreadFunc();
 
+    // Loop-closure consistency gate. Given the graph-pose initial guess and the
+    // refined registration result for a candidate pair, returns true if the
+    // implied correction is acceptable. Rejects a correction whose relative
+    // heading (or, if enabled, translation) change exceeds the trusted-drift
+    // bound -- a high-inlier match to a wrong, rotated place in repetitive
+    // geometry. Writes the measured rotation/translation correction to the out
+    // params so the caller can log a rejection. Shared by the incremental LC
+    // path and (future) BEV re-lock recovery.
+    bool loopClosureCorrectionOk(const Eigen::Isometry3d& init_guess,
+                                 const Eigen::Isometry3d& refined,
+                                 double& rot_corr, double& trans_corr) const;
+
     // Background initialization thread. Active when a loaded map is present and
     // init_state_ != FOUND. Builds the aggregate BEV map image at startup, then
     // dequeues live nodes, generates and scores hypotheses via BEV NCC + two-stage
@@ -341,6 +353,14 @@ private:
     double lc_min_inlier_percent_      = 80.0;
     double lc_attempt_trans_threshold_ = 1.0;  // [m]
     double lc_attempt_rot_threshold_   = 0.5;  // [rad]
+    // Consistency gate: reject a loop closure whose implied correction (refined
+    // pose vs the graph-pose initial guess) is grossly inconsistent with the
+    // trusted live odometry. Heading is observable and accurate here, so a
+    // correct incremental LC never needs a large relative-heading correction; a
+    // large one indicates a high-inlier match to a wrong, rotated place in
+    // repetitive geometry. <= 0 disables the corresponding check.
+    double lc_max_heading_correction_  = 0.26;  // [rad] ~15 deg
+    double lc_max_trans_correction_    = 0.0;   // [m], 0 = disabled
 
     // Multi-resolution loop closure: coarse stage parameters.
     // The coarse stage runs first with a larger cell map and wider correspondence
@@ -550,6 +570,7 @@ private:
         size_t n_in         = 0;     // input points (base frame, pre-downsample)
         size_t n_ds         = 0;     // points after frame voxel downsample
         double t_gicp_ms    = 0.0;   // GICP registration time
+        uint64_t lc_rejected = 0;    // cumulative loop closures blocked by consistency gate
     } diag_;
 
     std::string   diag_csv_path_;          // CSV output path; empty = disabled
@@ -667,6 +688,10 @@ private:
     std::condition_variable lc_cv_;
     std::queue<std::pair<uint64_t, small_gicp::PointCloud::Ptr>> lc_queue_;
     std::atomic<bool>       lc_running_{false};
+    // Cumulative count of loop closures blocked by the consistency gate
+    // (loopClosureCorrectionOk). Incremented on the LC thread, sampled into the
+    // per-scan diag CSV (lc_rejected column); a step marks a blocked closure.
+    std::atomic<uint64_t>   lc_rejected_count_{0};
     std::atomic<bool>       publish_heavy_pending_{false};
     std::atomic<double>     last_pub_stamp_ = 0;
     std::thread             lc_thread_;
