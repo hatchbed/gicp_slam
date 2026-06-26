@@ -84,6 +84,13 @@ public:
 
     void transformLiveNodes(const Eigen::Isometry3d& transform);
 
+    // Rigidly transform a specific subset of nodes (by id), leaving all others
+    // fixed. Loaded/static nodes in the list are skipped. Used by map re-lock
+    // recovery to snap only a diverged cluster into the trusted frame (unlike
+    // transformLiveNodes, which moves every live node).
+    void transformNodes(const std::vector<uint64_t>& ids,
+                        const Eigen::Isometry3d& transform);
+
     // -------------------------------------------------------------------------
     // Edge management
     // -------------------------------------------------------------------------
@@ -164,6 +171,29 @@ public:
     std::vector<uint64_t> findLoopClosureCandidates(
         uint64_t query_id, double xy_radius) const;
 
+    // Edge sets for graph hop-distance queries.
+    //   ALL_REAL      -- odometry + loop-closure edges (a loop closure correctly
+    //                    shortcuts topology). Use to decide whether a candidate is
+    //                    a genuine, topologically-distant revisit.
+    //   ODOMETRY_ONLY -- odometry edges only: the contiguous travel chain. Use to
+    //                    grow the diverged cluster (nodes that drifted together)
+    //                    so a fresh recovery edge cannot re-classify it as trusted.
+    enum class EdgeSet { ALL_REAL, ODOMETRY_ONLY };
+
+    // Bounded BFS hop distance between two nodes over the chosen edge set.
+    // Returns the hop count, or max_hops + 1 if b is not reachable from a within
+    // max_hops (a sentinel meaning "at least this far"). PROVISIONAL edges are
+    // never traversed.
+    int graphDistance(uint64_t a, uint64_t b, int max_hops, EdgeSet edge_set) const;
+
+    // Single bounded BFS from src: returns the hop distance to every node
+    // reachable within max_hops over the chosen edge set (including src at 0).
+    // Nodes absent from the result are more than max_hops away. One adjacency
+    // build per call, so callers that need distances to many nodes should use
+    // this rather than repeated graphDistance() calls.
+    std::unordered_map<uint64_t, int> graphDistancesFrom(
+        uint64_t src, int max_hops, EdgeSet edge_set) const;
+
     // -------------------------------------------------------------------------
     // Loop closure attempt tracking
     // -------------------------------------------------------------------------
@@ -182,6 +212,39 @@ public:
         const Eigen::Isometry3d& initial_T,
         double trans_thresh, double rot_thresh) const;
 
+    // Clear all loop-closure attempt records (both directions) for the given
+    // nodes. Called after a successful BEV re-anchor moves a diverged cluster so
+    // that incremental loop closure re-engages and tightens the freshly-aligned
+    // nodes instead of being suppressed by stale failed-attempt records.
+    void clearLoopClosureAttempts(const std::vector<uint64_t>& ids);
+
+    // -------------------------------------------------------------------------
+    // BEV re-lock attempt tracking
+    // -------------------------------------------------------------------------
+    // BEV recovery is a prior-free query, so it is gated per (query, reference)
+    // relationship rather than once-per-node: a query may validly be re-tried
+    // against an older subgraph when new reference content appears OR when the
+    // reference poses shift. recordBevAttempt stores the reference poses at
+    // attempt time; bevAttemptAllowed re-permits when any candidate reference is
+    // new or has moved past the thresholds.
+
+    // Record a failed BEV recovery attempt: store the current pose of every
+    // reference node the query was matched against.
+    void recordBevAttempt(uint64_t query_id, const std::vector<uint64_t>& ref_ids);
+
+    // True if a BEV attempt for query_id against this reference set is warranted:
+    // some candidate reference is not yet recorded, or its pose has shifted by
+    // more than trans_thresh [m] / rot_thresh [rad] since it was last recorded.
+    bool bevAttemptAllowed(uint64_t query_id, const std::vector<uint64_t>& ref_ids,
+                           double trans_thresh, double rot_thresh) const;
+
+    // Drop BEV attempt records (both directions) for the given nodes.
+    void clearBevAttempts(const std::vector<uint64_t>& ids);
+
+    // Monotonic counter bumped whenever node poses change (optimize / transform).
+    // The recovery sweep compares it against the generation its cached reference
+    // BEV was built at to decide when a full rebuild is required.
+    uint64_t poseGeneration() const { return pose_generation_; }
 
     // -------------------------------------------------------------------------
     // Stats and views
@@ -225,6 +288,16 @@ private:
     // Value: list of T_to_from transforms tried as initial conditions.
     std::unordered_map<uint64_t,
         std::unordered_map<uint64_t, std::vector<Eigen::Isometry3d>>> lc_attempts_;
+
+    // Records BEV re-lock attempts. Outer key: query node id. Inner key:
+    // reference node id. Value: the reference node's pose (map frame) at attempt
+    // time, so re-attempts can be re-permitted when references move.
+    std::unordered_map<uint64_t,
+        std::unordered_map<uint64_t, Eigen::Isometry3d>> bev_attempts_;
+
+    // Bumped on every pose-mutating operation (optimize, transformLiveNodes,
+    // transformNodes). Read via poseGeneration() to invalidate cached BEV maps.
+    uint64_t pose_generation_ = 0;
 };
 
 }  // namespace gicp_slam

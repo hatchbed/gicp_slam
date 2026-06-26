@@ -159,6 +159,28 @@ void SlamGraph::transformLiveNodes(const Eigen::Isometry3d& transform) {
             }
         }
     }
+    ++pose_generation_;
+}
+
+void SlamGraph::transformNodes(const std::vector<uint64_t>& ids,
+                               const Eigen::Isometry3d& transform) {
+    for (uint64_t id : ids) {
+        auto it = nodes_.find(id);
+        if (it == nodes_.end()) continue;
+        MapNode& node = it->second;
+        if (node.is_loaded || node.is_static) continue;
+
+        Eigen::Isometry3d current_pose = lidar_utils::poseToIsometry(*node.pose);
+        Eigen::Isometry3d new_pose = transform * current_pose;
+        *node.pose = lidar_utils::isometryToPose(new_pose);
+
+        if (!mode_3d_) {
+            (*node.pose)[kPoseIdxZ]  = 0.0;
+            (*node.pose)[kPoseIdxRX] = 0.0;
+            (*node.pose)[kPoseIdxRY] = 0.0;
+        }
+    }
+    ++pose_generation_;
 }
 
 // ---------------------------------------------------------------------------
@@ -441,6 +463,10 @@ void SlamGraph::optimize(int max_iterations) {
     ceres::Solve(options, &problem, &summary);
 
     HB_DEBUG("graph", "Ceres: {}", summary.BriefReport().c_str());
+
+    // Node poses changed; invalidate any cached pose-derived state (e.g. the
+    // recovery sweep's cached reference BEV map).
+    ++pose_generation_;
 }
 
 // ---------------------------------------------------------------------------
@@ -546,6 +572,76 @@ std::vector<uint64_t> SlamGraph::findLoopClosureCandidates(
     return candidates;
 }
 
+int SlamGraph::graphDistance(uint64_t a, uint64_t b, int max_hops,
+                             EdgeSet edge_set) const {
+    if (a == b) return 0;
+    if (!hasNode(a) || !hasNode(b)) return max_hops + 1;
+
+    // Build adjacency over the requested edge set. PROVISIONAL edges are never
+    // traversed; ODOMETRY_ONLY additionally excludes loop-closure edges.
+    std::unordered_map<uint64_t, std::vector<uint64_t>> adj;
+    for (const auto& edge : edges_) {
+        if (edge.type == EdgeType::PROVISIONAL) continue;
+        if (edge_set == EdgeSet::ODOMETRY_ONLY && edge.type != EdgeType::ODOMETRY) {
+            continue;
+        }
+        adj[edge.from_id].push_back(edge.to_id);
+        adj[edge.to_id].push_back(edge.from_id);
+    }
+
+    std::unordered_map<uint64_t, int> depth;
+    std::queue<uint64_t> q;
+    depth[a] = 0;
+    q.push(a);
+    while (!q.empty()) {
+        const uint64_t cur = q.front(); q.pop();
+        const int d = depth[cur];
+        if (d >= max_hops) continue;  // do not expand past the bound
+        const auto it = adj.find(cur);
+        if (it == adj.end()) continue;
+        for (const uint64_t nb : it->second) {
+            if (depth.count(nb)) continue;
+            if (nb == b) return d + 1;
+            depth[nb] = d + 1;
+            q.push(nb);
+        }
+    }
+    return max_hops + 1;  // not reachable within max_hops
+}
+
+std::unordered_map<uint64_t, int> SlamGraph::graphDistancesFrom(
+    uint64_t src, int max_hops, EdgeSet edge_set) const {
+    std::unordered_map<uint64_t, int> depth;
+    if (!hasNode(src)) return depth;
+
+    std::unordered_map<uint64_t, std::vector<uint64_t>> adj;
+    for (const auto& edge : edges_) {
+        if (edge.type == EdgeType::PROVISIONAL) continue;
+        if (edge_set == EdgeSet::ODOMETRY_ONLY && edge.type != EdgeType::ODOMETRY) {
+            continue;
+        }
+        adj[edge.from_id].push_back(edge.to_id);
+        adj[edge.to_id].push_back(edge.from_id);
+    }
+
+    std::queue<uint64_t> q;
+    depth[src] = 0;
+    q.push(src);
+    while (!q.empty()) {
+        const uint64_t cur = q.front(); q.pop();
+        const int d = depth[cur];
+        if (d >= max_hops) continue;
+        const auto it = adj.find(cur);
+        if (it == adj.end()) continue;
+        for (const uint64_t nb : it->second) {
+            if (depth.count(nb)) continue;
+            depth[nb] = d + 1;
+            q.push(nb);
+        }
+    }
+    return depth;
+}
+
 // ---------------------------------------------------------------------------
 // Loop closure attempt tracking
 // ---------------------------------------------------------------------------
@@ -578,6 +674,69 @@ bool SlamGraph::wasAttempted(
         }
     }
     return false;
+}
+
+void SlamGraph::clearLoopClosureAttempts(const std::vector<uint64_t>& ids) {
+    for (uint64_t id : ids) {
+        lc_attempts_.erase(id);
+    }
+    for (auto& [from_id, inner] : lc_attempts_) {
+        for (uint64_t id : ids) {
+            inner.erase(id);
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// BEV re-lock attempt tracking
+// ---------------------------------------------------------------------------
+
+void SlamGraph::recordBevAttempt(uint64_t query_id,
+                                 const std::vector<uint64_t>& ref_ids) {
+    auto& inner = bev_attempts_[query_id];
+    for (uint64_t ref_id : ref_ids) {
+        const auto it = nodes_.find(ref_id);
+        if (it == nodes_.end()) continue;
+        inner[ref_id] = lidar_utils::poseToIsometry(*it->second.pose);
+    }
+}
+
+bool SlamGraph::bevAttemptAllowed(uint64_t query_id,
+                                  const std::vector<uint64_t>& ref_ids,
+                                  double trans_thresh, double rot_thresh) const {
+    const auto outer = bev_attempts_.find(query_id);
+    if (outer == bev_attempts_.end()) {
+        return !ref_ids.empty();  // never attempted -> any reference is new
+    }
+
+    for (uint64_t ref_id : ref_ids) {
+        const auto rec = outer->second.find(ref_id);
+        if (rec == outer->second.end()) {
+            return true;  // a reference not yet tried against this query
+        }
+        const auto node_it = nodes_.find(ref_id);
+        if (node_it == nodes_.end()) continue;
+
+        const Eigen::Isometry3d cur = lidar_utils::poseToIsometry(*node_it->second.pose);
+        const double dt = (cur.translation() - rec->second.translation()).norm();
+        if (dt >= trans_thresh) return true;  // reference moved -> retry warranted
+
+        const Eigen::AngleAxisd aa(
+            (cur.rotation().transpose() * rec->second.rotation()).eval());
+        if (std::abs(aa.angle()) >= rot_thresh) return true;
+    }
+    return false;
+}
+
+void SlamGraph::clearBevAttempts(const std::vector<uint64_t>& ids) {
+    for (uint64_t id : ids) {
+        bev_attempts_.erase(id);
+    }
+    for (auto& [query_id, inner] : bev_attempts_) {
+        for (uint64_t id : ids) {
+            inner.erase(id);
+        }
+    }
 }
 
 }  // namespace gicp_slam
