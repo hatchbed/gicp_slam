@@ -72,6 +72,7 @@ void SlamGraph::removeNode(uint64_t id) {
             }
         }
     }
+    ++graph_version_;
 }
 
 uint64_t SlamGraph::addNode(
@@ -105,6 +106,7 @@ uint64_t SlamGraph::addNode(
         temp_node_ids_.push_back(id);
     }
 
+    ++graph_version_;
     return id;
 }
 
@@ -160,6 +162,7 @@ void SlamGraph::transformLiveNodes(const Eigen::Isometry3d& transform) {
         }
     }
     ++pose_generation_;
+    ++graph_version_;
 }
 
 void SlamGraph::transformNodes(const std::vector<uint64_t>& ids,
@@ -181,6 +184,7 @@ void SlamGraph::transformNodes(const std::vector<uint64_t>& ids,
         }
     }
     ++pose_generation_;
+    ++graph_version_;
 }
 
 // ---------------------------------------------------------------------------
@@ -227,6 +231,7 @@ void SlamGraph::clearProvisionalEdges() {
         std::remove_if(edges_.begin(), edges_.end(),
             [](const MapEdge& e) { return e.type == EdgeType::PROVISIONAL; }),
         edges_.end());
+    ++graph_version_;
 }
 
 void SlamGraph::addEdge(
@@ -240,6 +245,7 @@ void SlamGraph::addEdge(
     edge.delta = delta;
     edge.information = information;
     edges_.push_back(std::move(edge));
+    ++graph_version_;
 }
 
 
@@ -467,6 +473,7 @@ void SlamGraph::optimize(int max_iterations) {
     // Node poses changed; invalidate any cached pose-derived state (e.g. the
     // recovery sweep's cached reference BEV map).
     ++pose_generation_;
+    ++graph_version_;
 }
 
 // ---------------------------------------------------------------------------

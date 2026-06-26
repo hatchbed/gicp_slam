@@ -93,6 +93,13 @@ private:
     // Runs on the odom worker thread; was formerly the body of onPointCloud.
     void processScan(const sensor_msgs::msg::PointCloud2::ConstSharedPtr& msg);
 
+    // Set the calling (background) thread's scheduling: SCHED_BATCH + nice_level.
+    // SCHED_BATCH avoids preempting the odom worker / executor on wakeup; nice
+    // sets a fair-share weight below the worker's, so the thread makes steady
+    // progress under load instead of being starved like SCHED_IDLE. Privilege-free
+    // to lower; warns and continues on failure. Called from within the thread.
+    void applyBackgroundScheduling(const char* name, int nice_level);
+
     // Body-frame twist with covariance. Integrates into T_dr_ and sigma_dr_.
     // A helper node is expected to fuse wheel odometry and IMU upstream.
     void onTwist(
@@ -290,8 +297,9 @@ private:
     // Publish graph node/edge markers. Called with graph_mutex_ held.
     void publishGraphMarkers(const rclcpp::Time& stamp);
 
-    // Publish map cloud and per-node colored markers. Expensive; called from
-    // the LC thread. Must be called with graph_mutex_ held.
+    // Publish map cloud and per-node colored/graph markers. Expensive. Must be
+    // called WITHOUT graph_mutex_ held: it snapshots the graph under the lock, then
+    // builds and publishes unlocked so it does not block node creation / LC.
     void publishHeavy(const rclcpp::Time& stamp);
 
     // Publish the aggregate BEV map image (normalized to mono8) on bev_map_pub_.
@@ -459,6 +467,13 @@ private:
     int    reloc_min_supporters_   = 2;    // diverged-cluster nodes that must corroborate a
                                            // hypothesis (incl. the query) to accept a re-anchor
     double reloc_ncc_margin_       = 0.0;  // min NCC best-vs-second margin; 0 = disabled
+
+    // Background-thread nice levels (SCHED_BATCH). Higher = lower priority / smaller
+    // CFS share. The odom worker and executor run at nice 0; these stay below them
+    // but, unlike SCHED_IDLE, get a guaranteed fair share so loop closure and
+    // recovery make steady progress and release graph_mutex_ promptly under load.
+    int    lc_thread_nice_       = 10;  // loop-closure thread
+    int    recovery_thread_nice_ = 15;  // init / map re-lock recovery thread (heavier, less urgent)
 
     // -------------------------------------------------------------------------
     // State
@@ -757,6 +772,14 @@ private:
     // broadcastMapOdomTf() acquires it directly (timer callback).
     std::mutex graph_mutex_;
     std::mutex tf_mutex_;
+
+    // Serializes visualization publishing and gates it by graph version so a stale
+    // snapshot (built from an older graph) is never published after a newer one.
+    // last_pub_*_ver_ are the highest graph versions yet published on each channel;
+    // a publish whose snapshot version is not newer is dropped. Guarded by pub_mutex_.
+    std::mutex pub_mutex_;
+    uint64_t   last_pub_graph_ver_ = 0;  // graph (node/edge) markers
+    uint64_t   last_pub_cloud_ver_ = 0;  // map cloud + colored map markers
 
     // Sentinel node ID pushed to lc_queue_ to wake the LC thread without new work.
     static constexpr uint64_t LC_WAKEUP_SENTINEL = std::numeric_limits<uint64_t>::max();

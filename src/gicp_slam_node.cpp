@@ -29,6 +29,7 @@
 #include <gicp_slam/gicp_slam_node.h>
 
 #include <algorithm>
+#include <cerrno>
 #include <chrono>
 #include <cmath>
 #include <ctime>
@@ -36,6 +37,8 @@
 #include <limits>
 #include <pthread.h>
 #include <sched.h>
+#include <sys/resource.h>
+#include <sys/time.h>
 #include <unordered_set>
 
 #include <opencv2/core.hpp>
@@ -383,6 +386,14 @@ void GicpSlamNode::onInit() {
                    "Map re-lock: minimum NCC score margin between the best and second-best BEV "
                    "peak to accept; 0 disables the ambiguity check")
                    .min(0.0).max(1.0).dynamic().declare();
+    params_->param(&lc_thread_nice_, "lc_thread_nice", 10,
+                   "Loop-closure thread nice level (SCHED_BATCH). Higher = lower priority; the "
+                   "odom worker runs at 0. Steady fair share without preempting the worker.")
+                   .min(0).max(19).declare();
+    params_->param(&recovery_thread_nice_, "recovery_thread_nice", 15,
+                   "Init / map re-lock recovery thread nice level (SCHED_BATCH). Heavier and less "
+                   "urgent than loop closure, so it defaults below it.")
+                   .min(0).max(19).declare();
 
     // Re-initialize the pose buffer with the configured window size.
     pose_buffer_ = hatchbed_common::transforms::PoseBuffer(pose_buffer_max_age_);
@@ -496,18 +507,6 @@ void GicpSlamNode::onInit() {
     lc_running_ = true;
     lc_thread_  = std::thread(&GicpSlamNode::lcThreadFunc, this);
 
-    // LC closures are not time-critical; demote to SCHED_IDLE so the odom worker
-    // and executor take priority on contested cores.  Privilege-free (lowering own
-    // priority never requires elevated privileges).  Warn and continue on failure.
-    {
-        struct sched_param sp = {};
-        sp.sched_priority = 0;
-        const int rc = pthread_setschedparam(lc_thread_.native_handle(), SCHED_IDLE, &sp);
-        if (rc != 0) {
-            HB_WARN(this, "Could not set LC thread to SCHED_IDLE (rc={}); continuing.", rc);
-        }
-    }
-
     // The init/recovery thread always runs: with a loaded map it first performs
     // global localization (STARTUP -> FOUND), then in every mode it runs the
     // self-driven map re-lock recovery sweep. init_running_ gates only the
@@ -518,16 +517,10 @@ void GicpSlamNode::onInit() {
     }
     init_thread_ = std::thread(&GicpSlamNode::initThreadFunc, this);
 
-    // Recovery/init work is not latency-critical; demote to SCHED_IDLE so the
-    // odom worker and executor take priority on contested cores.
-    {
-        struct sched_param sp = {};
-        sp.sched_priority = 0;
-        const int rc = pthread_setschedparam(init_thread_.native_handle(), SCHED_IDLE, &sp);
-        if (rc != 0) {
-            HB_WARN(this, "Could not set init thread to SCHED_IDLE (rc={}); continuing.", rc);
-        }
-    }
+    // The LC and init/recovery threads set their own scheduling (SCHED_BATCH +
+    // nice) from inside their thread functions, so they make steady fair-share
+    // progress under load without preempting the odom worker -- see
+    // applyBackgroundScheduling().
 }
 
 GicpSlamNode::~GicpSlamNode() {
@@ -566,6 +559,26 @@ GicpSlamNode::~GicpSlamNode() {
     init_cv_.notify_all();
     if (init_thread_.joinable()) {
         init_thread_.join();
+    }
+}
+
+void GicpSlamNode::applyBackgroundScheduling(const char* name, int nice_level) {
+    // Called from within a background thread. SCHED_BATCH keeps it from preempting
+    // interactive threads (the odom worker / executor) on wakeup, while CFS still
+    // guarantees a fair share -- unlike SCHED_IDLE, which is starved for seconds
+    // under load (and then holds graph_mutex_ while descheduled). The nice level is
+    // per-thread on Linux (setpriority with who=0 = the calling thread). Both are
+    // privilege-free to lower; warn and continue on failure.
+    struct sched_param sp = {};
+    sp.sched_priority = 0;
+    const int rc = pthread_setschedparam(pthread_self(), SCHED_BATCH, &sp);
+    if (rc != 0) {
+        HB_WARN(this, "Could not set {} thread to SCHED_BATCH (rc={}); continuing.", name, rc);
+    }
+    errno = 0;
+    if (setpriority(PRIO_PROCESS, 0, nice_level) != 0 && errno != 0) {
+        HB_WARN(this, "Could not nice {} thread to {} (errno={}); continuing.",
+                name, nice_level, errno);
     }
 }
 
@@ -2083,6 +2096,7 @@ bool GicpSlamNode::loopClosureCorrectionOk(const Eigen::Isometry3d& init_guess,
 }
 
 void GicpSlamNode::lcThreadFunc() {
+    applyBackgroundScheduling("LC", lc_thread_nice_);
     size_t lc_batch_count = 0;
 
     while (true) {
@@ -2108,8 +2122,7 @@ void GicpSlamNode::lcThreadFunc() {
         bool do_publish_heavy = publish_heavy_pending_.exchange(false);
         if (do_publish_heavy) {
             profile_scope("publish_heavy");
-            std::lock_guard<std::mutex> lock(graph_mutex_);
-            publishHeavy(now());
+            publishHeavy(now());  // self-locking: snapshots, then builds/publishes unlocked
         }
 
         // LC profiler: one frame per candidate batch on the LC thread.
@@ -2282,8 +2295,7 @@ void GicpSlamNode::lcThreadFunc() {
 
         if (do_publish_heavy) {
             profile_scope("publish_heavy");
-            std::lock_guard<std::mutex> lock(graph_mutex_);
-            publishHeavy(now());
+            publishHeavy(now());  // self-locking: snapshots, then builds/publishes unlocked
         }
 
         profile::pop();
@@ -2296,6 +2308,7 @@ void GicpSlamNode::lcThreadFunc() {
 }
 
 void GicpSlamNode::initThreadFunc() {
+    applyBackgroundScheduling("init/recovery", recovery_thread_nice_);
     HB_INFO(this, "Started initialization thread to register with existing map.");
 
     // Build the aggregate BEV map image from all loaded nodes under graph lock.
@@ -2794,7 +2807,10 @@ void GicpSlamNode::initThreadFunc() {
                     updateMapOdomTf();
                     broadcastMapOdomTf(false);
                     broadcastMapOdomTf();
-                    publishHeavy(now());
+                    // Defer the heavy map-cloud publish to the LC thread (publishHeavy
+                    // is no longer callable under graph_mutex_); the re-queue below
+                    // wakes it. TF is already broadcast, which is the time-critical part.
+                    publish_heavy_pending_ = true;
 
                     // 5. Collect non-seed live nodes to re-queue for loop closure.
                     // Now that the live graph is snapped into map frame, all live
@@ -3314,8 +3330,7 @@ GicpSlamNode::RecoveryOutcome GicpSlamNode::recoveryStep(uint64_t query_id) {
     if (committed) {
         broadcastMapOdomTf(false);
         broadcastMapOdomTf();
-        std::lock_guard<std::mutex> lock(graph_mutex_);
-        publishHeavy(now());
+        publishHeavy(now());  // self-locking
     }
     return Outcome::kAttempted;
 }
@@ -3398,18 +3413,43 @@ std::unordered_map<uint64_t, MapNode> GicpSlamNode::displayNodes() {
 }
 
 void GicpSlamNode::publishGraphMarkers(const rclcpp::Time& stamp) {
-    if (graph_pub_->get_subscription_count() > 0) {
-        graph_pub_->publish(visualization::buildGraphMarkers(
-            displayNodes(), graph_->edges(), map_frame_, stamp));
+    // Called with graph_mutex_ held. Gate by graph version (under pub_mutex_) so this
+    // and publishHeavy never publish graph markers out of version order. pub_mutex_
+    // is always taken after graph_mutex_ (or standalone in publishHeavy), never the
+    // reverse, so there is no lock-order inversion.
+    if (graph_pub_->get_subscription_count() == 0) return;
+    auto markers = visualization::buildGraphMarkers(
+        displayNodes(), graph_->edges(), map_frame_, stamp);
+    const uint64_t version = graph_->graphVersion();
+    std::lock_guard<std::mutex> pub_lock(pub_mutex_);
+    if (version > last_pub_graph_ver_) {
+        last_pub_graph_ver_ = version;
+        graph_pub_->publish(markers);
     }
 }
 
 void GicpSlamNode::publishHeavy(const rclcpp::Time& stamp) {
-    // Provisional-offset-adjusted copy so all published artifacts (map cloud,
-    // node markers, graph markers) agree with the broadcast map->odom TF.
-    const auto display = displayNodes();
+    // Call WITHOUT graph_mutex_ held. graph_mutex_ is taken only to snapshot the
+    // node poses (provisional-offset-adjusted) and edges; the heavy map-cloud and
+    // colored-marker construction then runs unlocked off the copy, so node creation
+    // and loop closure are not blocked for the duration of the build/publish.
+    std::unordered_map<uint64_t, MapNode> display;
+    std::vector<MapEdge> edges;
+    uint64_t version = 0;
+    {
+        std::lock_guard<std::mutex> lock(graph_mutex_);
+        display = displayNodes();
+        edges   = graph_->edges();
+        version = graph_->graphVersion();
+    }
 
-    if (map_pub_->get_subscription_count() > 0) {
+    const bool want_cloud  = map_pub_->get_subscription_count() > 0;
+    const bool want_colored = map_markers_pub_->get_subscription_count() > 0;
+    const bool want_graph  = graph_pub_->get_subscription_count() > 0;
+
+    // Build the (heavy) artifacts off the snapshot, unlocked.
+    sensor_msgs::msg::PointCloud2 cloud_msg;
+    if (want_cloud) {
         // Until at least a provisional anchor to the loaded map exists, publish only
         // live nodes so the costmap does not mark obstacles from a prebuilt map that
         // has no alignment to the robot's position. Once PARTIAL, the speculative
@@ -3420,25 +3460,37 @@ void GicpSlamNode::publishHeavy(const rclcpp::Time& stamp) {
         if (live_only) {
             std::unordered_map<uint64_t, MapNode> live_nodes;
             for (const auto& [id, node] : display) {
-                if (!node.is_loaded) {
-                    live_nodes.emplace(id, node);
-                }
+                if (!node.is_loaded) live_nodes.emplace(id, node);
             }
-            map_pub_->publish(visualization::buildMapCloud(
-                live_nodes, map_frame_, stamp, map_publish_voxel_size_));
+            cloud_msg = visualization::buildMapCloud(
+                live_nodes, map_frame_, stamp, map_publish_voxel_size_);
         } else {
-            map_pub_->publish(visualization::buildMapCloud(
-                display, map_frame_, stamp, map_publish_voxel_size_));
+            cloud_msg = visualization::buildMapCloud(
+                display, map_frame_, stamp, map_publish_voxel_size_);
         }
     }
-
-    if (map_markers_pub_->get_subscription_count() > 0) {
+    if (want_colored) {
         visualization::buildNodeColoredMapMarkers(node_colored_map_markers_, display, map_frame_,
                                                   stamp);
-        map_markers_pub_->publish(node_colored_map_markers_);
+    }
+    visualization_msgs::msg::MarkerArray graph_msg;
+    if (want_graph) {
+        graph_msg = visualization::buildGraphMarkers(display, edges, map_frame_, stamp);
     }
 
-    publishGraphMarkers(stamp);
+    // Publish under pub_mutex_, gated by graph version so a snapshot older than what
+    // has already been published is dropped (no marker/cloud reverts), and so the
+    // publish() calls themselves are serialized in version order.
+    std::lock_guard<std::mutex> pub_lock(pub_mutex_);
+    if (want_graph && version > last_pub_graph_ver_) {
+        last_pub_graph_ver_ = version;
+        graph_pub_->publish(graph_msg);
+    }
+    if ((want_cloud || want_colored) && version > last_pub_cloud_ver_) {
+        last_pub_cloud_ver_ = version;
+        if (want_cloud)   map_pub_->publish(cloud_msg);
+        if (want_colored) map_markers_pub_->publish(node_colored_map_markers_);
+    }
 
     last_pub_stamp_ = stamp.seconds();
 }

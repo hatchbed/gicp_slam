@@ -246,6 +246,12 @@ public:
     // BEV was built at to decide when a full rebuild is required.
     uint64_t poseGeneration() const { return pose_generation_; }
 
+    // Monotonic counter bumped on ANY graph mutation (node add/remove, edge
+    // add/clear, pose change). Used to stamp published visualization snapshots so a
+    // stale snapshot (built from an older graph) is never published after a newer
+    // one -- prevents marker/cloud "reverts" from out-of-order async publishing.
+    uint64_t graphVersion() const { return graph_version_; }
+
     // -------------------------------------------------------------------------
     // Stats and views
     // -------------------------------------------------------------------------
@@ -298,6 +304,10 @@ private:
     // Bumped on every pose-mutating operation (optimize, transformLiveNodes,
     // transformNodes). Read via poseGeneration() to invalidate cached BEV maps.
     uint64_t pose_generation_ = 0;
+
+    // Bumped on every graph mutation (structure or pose). Read via graphVersion()
+    // to stamp published snapshots for monotonic (no-revert) publishing.
+    uint64_t graph_version_ = 0;
 };
 
 }  // namespace gicp_slam
