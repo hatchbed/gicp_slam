@@ -273,6 +273,25 @@ private:
     void nodeWriterFunc();
     void writeNode(NodeCreateRequest& req);
 
+    // Diagnostic metrics returned by createOdomEdge for captureNodeDiagnostics.
+    struct OdomEdgeDiag {
+        double t   = 0.0;  // translation norm of the edge delta [m]
+        double r   = 0.0;  // rotation of the edge delta [rad]
+        int    src = 0;    // 0 = none, 1 = GICP, 2 = DR-fallback
+    };
+
+    // Create and record the odometry edge from the previous node to new_id, save the
+    // new covariance for the next edge. Caller must hold graph_mutex_.
+    OdomEdgeDiag createOdomEdge(uint64_t new_id, uint64_t prev_id, bool has_prev,
+        const Eigen::Isometry3d& prev_anchor_odom, const NodeCreateRequest& req);
+
+    // Log per-node diagnostics after optimize(). Assumes diag_csv_ is open.
+    // Caller must hold graph_mutex_.
+    void captureNodeDiagnostics(uint64_t new_id, uint64_t prev_id, bool has_prev,
+        const Eigen::Isometry3d& diag_prev_pre, const Eigen::Isometry3d& diag_mo_pre,
+        const Eigen::Isometry3d& diag_new_pre, const OdomEdgeDiag& edge_diag,
+        const Eigen::Isometry3d& prev_anchor_odom, const NodeCreateRequest& req);
+
     void createStartupProvisionalNode(const rclcpp::Time& scan_stamp,
                                        const small_gicp::PointCloud::Ptr& slam_frame);
 
@@ -280,6 +299,22 @@ private:
     // items, snapshots candidate data under graph_mutex_, runs GICP without the
     // lock, then re-acquires graph_mutex_ to write results.
     void lcThreadFunc();
+
+    // Candidate snapshot for one loop closure GICP attempt.
+    struct LcCandSnap {
+        uint64_t id;
+        Eigen::Isometry3d init_T;
+        small_gicp::GaussianVoxelMap::Ptr gicp_map;
+        small_gicp::GaussianVoxelMap::Ptr coarse_gicp_map;
+    };
+
+    // Run GICP registrations for all loop closure candidates (no lock held).
+    // source is the new node's point cloud. Reads GICP settings from members.
+    // do_publish_heavy is set to true when a publish should happen.
+    // Returns true if at least one LC edge was added.
+    bool runLoopClosureGicp(uint64_t new_id, const std::vector<LcCandSnap>& snaps,
+                            const small_gicp::PointCloud& source,
+                            bool& do_publish_heavy);
 
     // Loop-closure consistency gate. Given the graph-pose initial guess and the
     // refined registration result for a candidate pair, returns true if the
@@ -301,6 +336,18 @@ private:
     // it runs the self-driven map re-lock recovery sweep until shutdown.
     void initThreadFunc();
 
+    // Run coarse+fine GICP on the top-M BEV candidates for live_id, merging
+    // passing results into hypotheses_. Reads GICP/BEV settings from members.
+    // Does NOT hold graph_mutex_; takes it briefly per candidate for graph lookups.
+    void runBevGicpHypotheses(uint64_t live_id, const small_gicp::PointCloud& live_cloud,
+        const std::vector<BevMatchResult>& matches, const Eigen::Isometry3d& T_live_node);
+
+    // Re-score all hypotheses against all current live nodes, updating
+    // aggregate_score, supporters, and contradictors on each. Takes graph_mutex_
+    // briefly per node for pose lookups.
+    void rescoreHypotheses(const std::vector<uint64_t>& live_ids,
+        const std::unordered_map<uint64_t, small_gicp::PointCloud::Ptr>& cloud_cache);
+
     // Self-driven map re-lock recovery sweep. Walks live nodes in sequence order,
     // and for each one that failed standard loop closure to a geometrically-near
     // but topologically-distant older subgraph, re-runs prior-free BEV global
@@ -321,6 +368,50 @@ private:
     // One recovery iteration for query node Q: evaluate the candidate predicate,
     // and if warranted run the BEV recovery pass.
     RecoveryOutcome recoveryStep(uint64_t query_id);
+
+    // Reference node snapshot for recovery GICP (pointer-stable after graph lock released).
+    struct RecoveryRefSnap {
+        uint64_t id = 0;
+        Eigen::Isometry3d pose;
+        small_gicp::GaussianVoxelMap::Ptr gicp_map;
+        small_gicp::GaussianVoxelMap::Ptr coarse_gicp_map;
+    };
+
+    // Cluster member snapshot for corroboration in the recovery sweep.
+    struct RecoveryClusterSnap {
+        uint64_t id = 0;
+        Eigen::Isometry3d pose;
+        VoxelMap::Ptr leaf;
+        small_gicp::PointCloud::Ptr cloud;
+    };
+
+    // Output of the recovery GICP+corroboration pass.
+    struct RecoveryGicpResult {
+        bool              valid          = true;   // false when ref BEV could not be built
+        bool              have_hyp       = false;
+        bool              ncc_ambiguous  = false;
+        uint64_t          seed_ref_id    = 0;
+        double            best_inlier    = -1.0;
+        int               supporters     = 0;
+        double            seed_ncc       = 0.0;
+        Eigen::Isometry3d T_seed_verified;
+        Eigen::Isometry3d T_map_live_sub;
+        Info6d            seed_info      = Info6d::Zero();
+    };
+
+    // Run BEV-NCC + top-M GICP + cluster corroboration for the recovery sweep.
+    // Reads GICP/BEV settings from members. Caller holds no lock.
+    // Returns valid=false when the reference BEV could not be built (caller should
+    // return kGated). ref_nodes_bev are deep-copied MapNodes used for BEV building.
+    RecoveryGicpResult runRecoveryGicp(
+        uint64_t query_id,
+        const std::vector<MapNode>& ref_nodes_bev,
+        const std::vector<RecoveryRefSnap>& ref_nodes,
+        const std::vector<RecoveryClusterSnap>& cluster_snaps,
+        const std::unordered_set<uint64_t>& distant_refs,
+        const Eigen::Isometry3d& T_live_query,
+        const small_gicp::PointCloud& query_cloud,
+        uint64_t pose_gen);
 
     // Rebuild-or-reuse the cached reference BEV for the given trusted/older node
     // set. Rebuilds from scratch when the membership or graph pose generation
