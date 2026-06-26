@@ -178,10 +178,35 @@ private:
     // failure_triggered: true when the node is being created because the odom
     // anchor failed (5 consecutive quality-gate failures) rather than from the
     // normal travel-distance trigger; forwarded to resetAnchor for diagnostics.
-    void createNewNode(
+    // Payload handed from the odom worker to the graph-writer thread to create one
+    // node. All fields are snapshots taken on the worker so it can move on without
+    // holding any graph state.
+    struct NodeCreateRequest {
+        VoxelMap::Ptr     leaf_map;          // finalized accumulator (moved from worker)
+        Eigen::Isometry3d T_odom_anchor;     // odom-frame anchor origin of this node
+        Info6d            edge_cov;          // covariance for this node's outgoing odom edge
+        bool              edge_from_gicp = false;  // provenance of edge_cov (GICP vs DR)
+        double            leaf_travel = 0.0;  // non-smeared leaf travel (diagnostics)
+    };
+
+    // Finalize the accumulated leaf into a graph node. Runs on the odom worker but
+    // does NOT touch graph_mutex_: it snapshots the inputs (leaf map, anchor odom
+    // pose, edge covariance), posts a NodeCreateRequest to the graph-writer thread,
+    // and immediately rebuilds the worker-private anchor so scan processing resumes
+    // without ever blocking on the graph lock. failure_triggered: true when the
+    // node is created because the odom anchor failed (5 consecutive gate failures)
+    // rather than from the travel-distance trigger.
+    void enqueueNodeCreation(
         const rclcpp::Time& scan_stamp,
         const small_gicp::PointCloud::Ptr& cloud_base,
         bool failure_triggered);
+
+    // Graph-writer thread: drains node_queue_ and applies each NodeCreateRequest
+    // to the graph (build maps, add node + odometry edge, optimize, update
+    // map->odom), then enqueues loop-closure / init work. The only writer of the
+    // node-bookkeeping members (latest_node_*, prev_node_lidar_odom_*).
+    void nodeWriterFunc();
+    void writeNode(NodeCreateRequest& req);
 
     void createStartupProvisionalNode(const rclcpp::Time& scan_stamp,
                                        const small_gicp::PointCloud::Ptr& slam_frame);
@@ -749,6 +774,20 @@ private:
     std::atomic<bool>       publish_heavy_pending_{false};
     std::atomic<double>     last_pub_stamp_ = 0;
     std::thread             lc_thread_;
+
+    // -------------------------------------------------------------------------
+    // Graph-writer thread (node creation)
+    // -------------------------------------------------------------------------
+    // The odom worker posts NodeCreateRequests here and never takes graph_mutex_
+    // itself; this thread applies them to the graph. Decouples odometry latency
+    // from graph-lock contention (a SCHED_IDLE LC/init/recovery thread starved
+    // while holding graph_mutex_ no longer stalls scan processing). Runs at normal
+    // priority (NOT SCHED_IDLE) so node creation keeps up.
+    std::mutex                  node_mutex_;
+    std::condition_variable     node_cv_;
+    std::queue<NodeCreateRequest> node_queue_;
+    bool                        node_shutdown_ = false;  // node_mutex_
+    std::thread                 node_thread_;
 
     // -------------------------------------------------------------------------
     // Initialization background thread

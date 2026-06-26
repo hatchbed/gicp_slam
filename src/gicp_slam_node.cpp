@@ -488,6 +488,11 @@ void GicpSlamNode::onInit() {
     odom_running_ = true;
     odom_thread_  = std::thread(&GicpSlamNode::odomThreadFunc, this);
 
+    // Graph-writer thread: applies node-creation requests from the odom worker so
+    // the worker never blocks on graph_mutex_. Normal priority (not SCHED_IDLE) so
+    // node creation is not starved while holding the graph lock.
+    node_thread_ = std::thread(&GicpSlamNode::nodeWriterFunc, this);
+
     lc_running_ = true;
     lc_thread_  = std::thread(&GicpSlamNode::lcThreadFunc, this);
 
@@ -530,6 +535,17 @@ GicpSlamNode::~GicpSlamNode() {
     odom_cv_.notify_all();
     if (odom_thread_.joinable()) {
         odom_thread_.join();
+    }
+
+    // The worker has stopped producing node requests; drain and stop the graph
+    // writer before the LC thread it feeds.
+    {
+        std::lock_guard<std::mutex> lock(node_mutex_);
+        node_shutdown_ = true;
+    }
+    node_cv_.notify_all();
+    if (node_thread_.joinable()) {
+        node_thread_.join();
     }
 
     // Join the LC thread before the recovery (init) thread: nothing should be
@@ -1094,7 +1110,7 @@ void GicpSlamNode::processScan(
     // into a seam node. This preserves a good submap across the seam and bounds how
     // much a failure poisons the graph; sub-min leaves are discarded as before.
     // Handled here (not in processScan's normal tail) so the frame-distance gate
-    // below cannot drop it, and so createNewNode/resetAnchor live in one place.
+    // below cannot drop it, and so node creation / resetAnchor live in one place.
     if (failure_reset_requested) {
         const double leaf_travel = (reset_travel_ref_.inverse() * leaf_extent_pose_)
                                        .translation().head<2>().norm();
@@ -1104,11 +1120,11 @@ void GicpSlamNode::processScan(
             current_leaf_map_ && !current_leaf_map_->flat_voxels.empty();
 
         if (make_seam) {
-            // createNewNode finalizes the leaf and rebuilds the anchor (resetAnchor
-            // with AnchorReason::FAILURE) at its end. It runs its own profiler frame,
-            // so finalize the odom profiler first.
+            // enqueueNodeCreation hands the leaf to the graph writer and rebuilds
+            // the anchor (resetAnchor with AnchorReason::FAILURE). It runs its own
+            // profiler frame, so finalize the odom profiler first.
             flush_odom_prof();
-            createNewNode(scan_stamp, cloud_base, /*failure_triggered=*/true);
+            enqueueNodeCreation(scan_stamp, cloud_base, /*failure_triggered=*/true);
         } else {
             // Sub-min content: discard the leaf and rebuild the anchor (legacy
             // behavior). The profile_scope lands in the still-active odom frame.
@@ -1189,13 +1205,13 @@ void GicpSlamNode::processScan(
         }
     }
 
-    // Finalize the odom profiler before createNewNode so the node-creation
+    // Finalize the odom profiler before node creation so the worker's anchor-reset
     // profiler starts a clean frame on the same thread-local instance.
     flush_odom_prof();
 
     if (trigger_reanchor) {
         // Distance-triggered node; failure-triggered nodes are handled above.
-        createNewNode(scan_stamp, cloud_base, /*failure_triggered=*/false);
+        enqueueNodeCreation(scan_stamp, cloud_base, /*failure_triggered=*/false);
     }
 
     {
@@ -1716,36 +1732,23 @@ void GicpSlamNode::resetAnchor(
 // Node creation (re-anchor event)
 // ---------------------------------------------------------------------------
 
-void GicpSlamNode::createNewNode(
-    const rclcpp::Time& scan_stamp,
-    const small_gicp::PointCloud::Ptr& cloud_base,
-    bool failure_triggered)
-{
-    if (!current_leaf_map_ || current_leaf_map_->flat_voxels.empty()) {
-        HB_WARN(this, "Skipping node creation: leaf map is empty.");
+// Apply one queued NodeCreateRequest to the graph. Runs on the graph-writer
+// thread; this is where graph_mutex_ is taken, NOT on the odom worker.
+void GicpSlamNode::writeNode(NodeCreateRequest& req) {
+    if (!req.leaf_map || req.leaf_map->flat_voxels.empty()) {
+        HB_WARN(this, "Graph writer: empty leaf map; skipping node.");
         return;
     }
 
-    HB_DEBUG(this, "Creating new node ...");
+    HB_DEBUG(this, "Writing new node ...");
 
-    // Snapshot the dead-reckoning covariance before taking graph_mutex_ (dr_mutex_
-    // stays a leaf lock). Used as the odometry-edge covariance fallback when GICP
-    // failed throughout the anchor period; must be read before resetAnchor() (at
-    // the end of this function) zeroes sigma_dr_.
-    Info6d sigma_dr_snapshot;
-    {
-        std::lock_guard<std::mutex> dr_lock(dr_mutex_);
-        sigma_dr_snapshot = sigma_dr_;
-    }
-
-    // Node-creation profiler: separate frame from the odom profiler (which was
-    // already finalized before this call in processScan).
+    // Node-writer profiler: thread-local to this writer thread.
     profile::push();
 
-    // Build source cloud and GICP map outside the lock (CPU-intensive).
+    // Build source cloud and GICP maps outside the lock (CPU-intensive).
     profile_scope("extract_source");
     auto source_cloud = lidar_utils::extractSourceCloud(
-        *current_leaf_map_, slam_map_knn_, num_threads_);
+        *req.leaf_map, slam_map_knn_, num_threads_);
 
     profile_scope("build_gicp_map");
     auto gicp_map = lidar_utils::buildGicpMap(*source_cloud, slam_map_cell_size_);
@@ -1780,7 +1783,7 @@ void GicpSlamNode::createNewNode(
             std::lock_guard<std::mutex> tf_lock(tf_mutex_);
             T_graph_odom = T_provisional_offset_.inverse() * T_map_odom_;
         }
-        const Eigen::Isometry3d T_map_node = T_graph_odom * T_odom_anchor_;
+        const Eigen::Isometry3d T_map_node = T_graph_odom * req.T_odom_anchor;
         Pose6d pose = lidar_utils::isometryToPose(T_map_node);
 
         const bool     has_prev = graph_->nodeCount() > 0;
@@ -1803,10 +1806,10 @@ void GicpSlamNode::createNewNode(
             diag_mo_pre = T_map_odom_;
         }
 
-        latest_node_anchor_odom_pose_ = T_odom_anchor_;
+        latest_node_anchor_odom_pose_ = req.T_odom_anchor;
 
         new_id          = graph_->addNode(
-            pose, std::move(current_leaf_map_), std::move(gicp_map));
+            pose, std::move(req.leaf_map), std::move(gicp_map));
         graph_->getNode(new_id).coarse_gicp_map = std::move(coarse_gicp_map);
         latest_node_id_ = new_id;
         has_any_node_   = true;
@@ -1822,7 +1825,8 @@ void GicpSlamNode::createNewNode(
         // placed regardless of any anchor moves between creations. The covariance
         // provenance (GICP vs DR fallback) is saved at node_{N-1} creation.
         if (has_prev && has_prev_node_lidar_odom_) {
-            const Eigen::Isometry3d edge_delta = prev_node_anchor_odom.inverse() * T_odom_anchor_;
+            const Eigen::Isometry3d edge_delta =
+                prev_node_anchor_odom.inverse() * req.T_odom_anchor;
             Pose6d delta = lidar_utils::isometryToPose(edge_delta);
             if (!mode_3d_) {
                 delta = lidar_utils::flatten2d(delta);
@@ -1853,13 +1857,12 @@ void GicpSlamNode::createNewNode(
                     prev_node_lidar_odom_from_gicp_ ? "GICP" : "DR-fallback");
         }
 
-        // Save the covariance (and its provenance) for the edge to the next node;
-        // must precede resetAnchor() which changes sigma_dr_. The edge delta itself
-        // is no longer deferred -- it is computed from the node origins above.
-        prev_node_lidar_odom_cov_   =
-            has_lidar_odom_cov_ ? last_lidar_odom_cov_anchor_ : sigma_dr_snapshot;
-        prev_node_lidar_odom_from_gicp_ = has_lidar_odom_cov_;
-        has_prev_node_lidar_odom_   = true;
+        // Save the covariance (and its provenance) for the edge to the next node.
+        // Precomputed on the worker (req) since sigma_dr_ has since been zeroed by
+        // the worker's resetAnchor; the edge delta is computed from node origins.
+        prev_node_lidar_odom_cov_       = req.edge_cov;
+        prev_node_lidar_odom_from_gicp_ = req.edge_from_gicp;
+        has_prev_node_lidar_odom_       = true;
 
         if (graph_->isLocalizationOnly()) {
             // Strict eviction (no BFS check) when the live graph has no real edges
@@ -1906,16 +1909,15 @@ void GicpSlamNode::createNewNode(
             const double mo_dr = std::abs(Eigen::AngleAxisd(
                 diag_mo_pre.linear().transpose() * mo_post.linear()).angle());
             // Anchor displacement since the previous node (a DR failure-seam moves
-            // T_odom_anchor_ between nodes; should otherwise match the odom edge).
+            // the anchor between nodes; should otherwise match the odom edge).
             const Eigen::Isometry3d anchor_delta =
-                prev_node_anchor_odom.inverse() * T_odom_anchor_;
+                prev_node_anchor_odom.inverse() * req.T_odom_anchor;
             const double anchor_dt = anchor_delta.translation().head<2>().norm();
             const double anchor_dr = std::abs(Eigen::AngleAxisd(anchor_delta.linear()).angle());
             const char* src = diag_edge_src == 1 ? "GICP" : (diag_edge_src == 2 ? "DR" : "none");
-            // Leaf non-smeared travel finalized into this node (reset reference ->
-            // last inserted frame). Confirms every node carries >= node_min_travel.
-            const double leaf_travel = (reset_travel_ref_.inverse() * leaf_extent_pose_)
-                                           .translation().head<2>().norm();
+            // Leaf non-smeared travel finalized into this node (snapshotted on the
+            // worker). Confirms every node carries >= node_min_travel.
+            const double leaf_travel = req.leaf_travel;
 
             HB_INFO(this,
                 "Node {} diag: optimize shift new {:.3f}m/{:.3f}rad prev[{}] {:.3f}m/{:.3f}rad | "
@@ -1942,21 +1944,74 @@ void GicpSlamNode::createNewNode(
         init_cv_.notify_one();
     }
 
-    // Immediately seed the new anchor so GICP resumes on the next scan.
-    // anchor_reset sub-steps (slam_seed, anchor_downsample, anchor_preprocess,
-    // anchor_build_map) appear as siblings in this profiler frame.
+    profile::pop();
+    profile::finalize();
+    HB_INFO(this, "Node {} write profile:{}", new_id, profile::get());
+}
+
+// Odom-worker side of node creation: snapshot the inputs, hand them to the graph
+// writer, and immediately rebuild the worker-private anchor. Never takes
+// graph_mutex_, so node-creation contention cannot stall scan processing.
+void GicpSlamNode::enqueueNodeCreation(
+    const rclcpp::Time& scan_stamp,
+    const small_gicp::PointCloud::Ptr& cloud_base,
+    bool failure_triggered)
+{
+    if (!current_leaf_map_ || current_leaf_map_->flat_voxels.empty()) {
+        HB_WARN(this, "Skipping node creation: leaf map is empty.");
+        return;
+    }
+
+    NodeCreateRequest req;
+    req.T_odom_anchor     = T_odom_anchor_;
+    req.leaf_travel       = (reset_travel_ref_.inverse() * leaf_extent_pose_)
+                                .translation().head<2>().norm();
+
+    // Covariance + provenance for this node's outgoing odometry edge. sigma_dr_ is
+    // read under dr_mutex_ before the resetAnchor() below zeroes it; the rest is
+    // worker-private state.
+    Info6d sigma_dr_snapshot;
+    {
+        std::lock_guard<std::mutex> dr_lock(dr_mutex_);
+        sigma_dr_snapshot = sigma_dr_;
+    }
+    req.edge_cov       = has_lidar_odom_cov_ ? last_lidar_odom_cov_anchor_ : sigma_dr_snapshot;
+    req.edge_from_gicp = has_lidar_odom_cov_;
+    req.leaf_map       = std::move(current_leaf_map_);  // fresh one allocated in resetAnchor
+
+    {
+        std::lock_guard<std::mutex> lock(node_mutex_);
+        node_queue_.push(std::move(req));
+    }
+    node_cv_.notify_one();
+
+    // Immediately rebuild the worker-private anchor so GICP resumes on the next
+    // scan, then re-base the last-node travel reference. No graph lock involved.
+    profile::push();
     profile_scope("anchor_reset");
     resetAnchor(scan_stamp, cloud_base,
                 failure_triggered ? AnchorReason::FAILURE : AnchorReason::NODE);
-
-    // Re-base the last-node (max-distance) reference: a node was just created at the
-    // new anchor origin, so the next node's travel is measured from here. resetAnchor
-    // already re-based the since-reset reference; both now coincide at this origin.
     node_travel_ref_ = T_odom_anchor_;
-
     profile::pop();
     profile::finalize();
-    HB_INFO(this, "Node {} profile:{}", new_id, profile::get());
+}
+
+// Graph-writer thread loop: drain node_queue_ and apply each request.
+void GicpSlamNode::nodeWriterFunc() {
+    while (true) {
+        NodeCreateRequest req;
+        {
+            std::unique_lock<std::mutex> lock(node_mutex_);
+            node_cv_.wait(lock, [this] {
+                return !node_queue_.empty() || node_shutdown_; });
+            if (node_shutdown_ && node_queue_.empty()) {
+                return;
+            }
+            req = std::move(node_queue_.front());
+            node_queue_.pop();
+        }
+        writeNode(req);
+    }
 }
 
 void GicpSlamNode::createStartupProvisionalNode(
