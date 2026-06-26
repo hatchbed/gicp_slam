@@ -137,7 +137,8 @@ void GicpSlamNode::onInit() {
                    .min(0.05).max(3.14159).dynamic().declare();
 
     params_->param(&gicp_max_iterations_, "gicp_max_iterations", 20,
-                   "Max iterations per GICP call (LC and init)").min(1).max(200).dynamic().declare();
+                   "Max iterations per GICP call (LC and init)")
+                   .min(1).max(200).dynamic().declare();
     params_->param(&odom_max_iter_, "odom_max_iter", 10,
                    "Max GICP iterations for odom registration (warm-start; fewer needed than LC)")
                    .min(1).max(200).dynamic().declare();
@@ -1097,8 +1098,8 @@ void GicpSlamNode::processScan(
             diag_.mo_yaw = std::atan2(T_map_odom_.linear()(1, 0), T_map_odom_.linear()(0, 0));
             diag_.prov_x   = T_provisional_offset_.translation().x();
             diag_.prov_y   = T_provisional_offset_.translation().y();
-            diag_.prov_yaw =
-                std::atan2(T_provisional_offset_.linear()(1, 0), T_provisional_offset_.linear()(0, 0));
+            diag_.prov_yaw = std::atan2(T_provisional_offset_.linear()(1, 0),
+                                        T_provisional_offset_.linear()(0, 0));
         }
         diag_.init_state = static_cast<int>(init_state_.load());
 

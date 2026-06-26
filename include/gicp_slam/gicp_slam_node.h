@@ -40,6 +40,7 @@
 #include <string>
 #include <thread>
 #include <unordered_map>
+#include <unordered_set>
 #include <utility>
 #include <vector>
 
@@ -625,50 +626,50 @@ private:
         size_t iterations   = 0;
         size_t num_inliers  = 0;
         double inlier_pct   = 0.0;
-        double condition    = 0.0;   // GICP Hessian condition number
-        double buf_lag_ms   = 0.0;   // scan stamp behind newest integrated twist
-        bool   lookup_miss  = false; // scan stamp not covered by the pose buffer
-        double innov_t      = 0.0;   // |GICP - initial guess| translation [m]
-        double innov_r      = 0.0;   // |GICP - initial guess| rotation [rad]
-        double innov_x      = 0.0;   // signed innovation x in base frame [m]
-        double innov_y      = 0.0;   // signed innovation y in base frame [m]
-        double innov_yaw    = 0.0;   // signed innovation yaw [rad]
-        bool   gt_valid     = false; // ground-truth pose available at this scan
-        double gt_dx        = 0.0;   // lidar-odom drift vs truth, x [m]
-        double gt_dy        = 0.0;   // lidar-odom drift vs truth, y [m]
-        double gt_dyaw      = 0.0;   // lidar-odom drift vs truth, yaw [rad]
-        double gt_dist      = 0.0;   // lidar-odom drift vs truth, |xy| [m]
-        double mo_x         = 0.0;   // map->odom correction translation x [m]
-        double mo_y         = 0.0;   // map->odom correction translation y [m]
-        double mo_yaw       = 0.0;   // map->odom correction yaw [rad]
-        int    init_state   = 0;     // localization init state (NONE..FOUND)
-        double prov_x       = 0.0;   // provisional offset translation x [m] (PARTIAL)
-        double prov_y       = 0.0;   // provisional offset translation y [m] (PARTIAL)
-        double prov_yaw     = 0.0;   // provisional offset yaw [rad] (PARTIAL)
-        double dr_delta_t   = 0.0;   // DR translation since last GICP guess [m]
-        double dr_delta_r   = 0.0;   // DR rotation since last GICP guess [rad]
-        double mahal_d2     = -1.0;  // Mahalanobis D^2 vs DR; -1 if not evaluated
+        double condition    = 0.0;    // GICP Hessian condition number
+        double buf_lag_ms   = 0.0;    // scan stamp behind newest integrated twist
+        bool   lookup_miss  = false;  // scan stamp not covered by the pose buffer
+        double innov_t      = 0.0;    // |GICP - initial guess| translation [m]
+        double innov_r      = 0.0;    // |GICP - initial guess| rotation [rad]
+        double innov_x      = 0.0;    // signed innovation x in base frame [m]
+        double innov_y      = 0.0;    // signed innovation y in base frame [m]
+        double innov_yaw    = 0.0;    // signed innovation yaw [rad]
+        bool   gt_valid     = false;  // ground-truth pose available at this scan
+        double gt_dx        = 0.0;    // lidar-odom drift vs truth, x [m]
+        double gt_dy        = 0.0;    // lidar-odom drift vs truth, y [m]
+        double gt_dyaw      = 0.0;    // lidar-odom drift vs truth, yaw [rad]
+        double gt_dist      = 0.0;    // lidar-odom drift vs truth, |xy| [m]
+        double mo_x         = 0.0;    // map->odom correction translation x [m]
+        double mo_y         = 0.0;    // map->odom correction translation y [m]
+        double mo_yaw       = 0.0;    // map->odom correction yaw [rad]
+        int    init_state   = 0;      // localization init state (NONE..FOUND)
+        double prov_x       = 0.0;    // provisional offset translation x [m] (PARTIAL)
+        double prov_y       = 0.0;    // provisional offset translation y [m] (PARTIAL)
+        double prov_yaw     = 0.0;    // provisional offset yaw [rad] (PARTIAL)
+        double dr_delta_t   = 0.0;    // DR translation since last GICP guess [m]
+        double dr_delta_r   = 0.0;    // DR rotation since last GICP guess [rad]
+        double mahal_d2     = -1.0;   // Mahalanobis D^2 vs DR; -1 if not evaluated
         double mahal_thr    = 0.0;
         bool   passed       = false;
-        int    gate_failed  = 0;     // 0 none, 1 converge, 2 inlier, 3 cond, 4 mahal
-        int    fallback     = 0;     // 0 not used, 1 used+failed, 2 used+rescued
+        int    gate_failed  = 0;      // 0 none, 1 converge, 2 inlier, 3 cond, 4 mahal
+        int    fallback     = 0;      // 0 not used, 1 used+failed, 2 used+rescued
         int    consec_fail  = 0;
-        bool   anchor_reset = false; // this scan triggered a failure-reset
-        size_t anchor_age   = 0;     // successful regs against current anchor before this scan
-        int    anchor_reason = 0;    // why current anchor was built: 0 startup, 1 node, 2 failure
-        size_t n_in         = 0;     // input points (base frame, pre-downsample)
-        size_t n_ds         = 0;     // points after frame voxel downsample
-        double t_gicp_ms    = 0.0;   // GICP registration time (wall)
-        double t_odom_cpu_ms = 0.0;  // worker thread-CPU time inside processLidarOdometry
-        double dr_wait_ms    = 0.0;  // worker wait to acquire dr_mutex_ this scan
-        uint64_t lc_rejected = 0;    // cumulative loop closures blocked by consistency gate
-        int      reloc_cands   = 0;  // warranted map re-lock candidates at last sweep pass
-        uint64_t reloc_attempt = 0;  // cumulative BEV re-lock attempts
-        uint64_t reloc_success = 0;  // cumulative successful re-lock re-anchors
+        bool   anchor_reset = false;  // this scan triggered a failure-reset
+        size_t anchor_age   = 0;      // successful regs against current anchor before this scan
+        int    anchor_reason = 0;     // why current anchor was built: 0 startup, 1 node, 2 failure
+        size_t n_in         = 0;      // input points (base frame, pre-downsample)
+        size_t n_ds         = 0;      // points after frame voxel downsample
+        double t_gicp_ms    = 0.0;    // GICP registration time (wall)
+        double t_odom_cpu_ms = 0.0;   // worker thread-CPU time inside processLidarOdometry
+        double dr_wait_ms    = 0.0;   // worker wait to acquire dr_mutex_ this scan
+        uint64_t lc_rejected = 0;     // cumulative loop closures blocked by consistency gate
+        int      reloc_cands   = 0;   // warranted map re-lock candidates at last sweep pass
+        uint64_t reloc_attempt = 0;   // cumulative BEV re-lock attempts
+        uint64_t reloc_success = 0;   // cumulative successful re-lock re-anchors
     } diag_;
 
-    std::string   diag_csv_path_;          // CSV output path; empty = disabled
-    std::ofstream diag_csv_;               // open only when diagnostics enabled
+    std::string   diag_csv_path_;  // CSV output path; empty = disabled
+    std::ofstream diag_csv_;       // open only when diagnostics enabled
     double        diag_last_scan_stamp_ = 0.0;  // previous logged scan stamp [s]
     size_t        diag_last_drops_      = 0;    // scan_drops_total_ at previous row
 
