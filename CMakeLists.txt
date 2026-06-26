@@ -100,6 +100,18 @@ if(BUILD_TESTING)
   ament_cpplint(
     FILTERS "-build/include_order"
     MAX_LINE_LENGTH 100)
+
+  # Unit tests for the pure functions (pose math, Ceres factors, BEV coords,
+  # serialization round-trip). Each test links the package library.
+  find_package(ament_cmake_gtest REQUIRED)
+  foreach(test_name
+      test_pose_conversions
+      test_ceres_factors
+      test_bev_coords
+      test_serialization)
+    ament_add_gtest(${test_name} test/${test_name}.cpp)
+    target_link_libraries(${test_name} ${PROJECT_NAME})
+  endforeach()
 endif()
 
 ament_package()
