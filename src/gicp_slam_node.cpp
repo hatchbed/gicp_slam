@@ -33,7 +33,6 @@
 #include <chrono>
 #include <cmath>
 #include <ctime>
-#include <iomanip>
 #include <limits>
 #include <pthread.h>
 #include <sched.h>
@@ -178,14 +177,14 @@ void GicpSlamNode::onInit() {
         std::bind(&GicpSlamNode::onSetLocalizationOnly, this,
                   std::placeholders::_1, std::placeholders::_2));
 
-    instr_window_start_ = std::chrono::steady_clock::now();
+    diag_log_.window_start = std::chrono::steady_clock::now();
 
-    openDiagCsv();
+    diag_log_.openCsv(diag_csv_path_, get_logger());
 
     // Ground-truth subscription is only useful for the drift diagnostic, so it
     // is created only when the CSV is enabled. Remap "ground_truth" to the sim
     // ground-truth odometry (e.g. /sim/odom from the Gazebo OdometryPublisher).
-    if (diag_csv_.is_open()) {
+    if (diag_log_.isOpen()) {
         gt_sub_ = create_subscription<nav_msgs::msg::Odometry>(
             "ground_truth", rclcpp::SensorDataQoS(),
             std::bind(&GicpSlamNode::onGroundTruth, this, std::placeholders::_1));
@@ -652,9 +651,9 @@ void GicpSlamNode::onTwist(
     // Phase 0: twist throughput. A large max inter-arrival gap relative to the
     // nominal rate indicates dropped twists (best-effort QoS) while the scan
     // callback hogged the single executor thread.
-    ++instr_twists_;
+    ++diag_log_.twists;
     if (dt > 0.0 && dt < 1.0) {
-        instr_twist_gap_max_ = std::max(instr_twist_gap_max_, dt);
+        diag_log_.twist_gap_max = std::max(diag_log_.twist_gap_max, dt);
     }
 
     // Skip stale messages and zero-dt steps (duplicate stamps)
@@ -782,118 +781,25 @@ void GicpSlamNode::onGroundTruth(const nav_msgs::msg::Odometry::ConstSharedPtr& 
     gt_buffer_.push(rclcpp::Time(msg->header.stamp), pose);
 }
 
-void GicpSlamNode::openDiagCsv() {
-    if (diag_csv_path_.empty()) {
-        return;
-    }
-    diag_csv_.open(diag_csv_path_, std::ios::out | std::ios::trunc);
-    if (!diag_csv_.is_open()) {
-        HB_WARN(this, "Could not open diagnostics CSV '{}'; per-scan diagnostics disabled.",
-                diag_csv_path_);
-        return;
-    }
-    diag_csv_ << "stamp,scan_dt_ms,drops,n_in,n_ds,t_gicp_ms,t_odom_ms,converged,iters,"
-                 "num_inliers,inlier_pct,cond,buf_lag_ms,lookup_miss,innov_t,innov_r,"
-                 "innov_x,innov_y,innov_yaw,dr_delta_t,dr_delta_r,mahal_d2,mahal_thr,passed,"
-                 "gate_failed,fallback,consec_fail,anchor_reset,anchor_age,anchor_reason,"
-                 "gt_valid,gt_dx,gt_dy,gt_dyaw,gt_dist,mo_x,mo_y,mo_yaw,init_state,"
-                 "prov_x,prov_y,prov_yaw,lc_rejected,"
-                 "reloc_cands,reloc_attempt,reloc_success,t_odom_cpu_ms,dr_wait_ms\n";
-    diag_csv_.flush();
-    HB_INFO(this, "Writing per-scan lidar-odometry diagnostics to {}", diag_csv_path_);
-}
-
-void GicpSlamNode::writeDiagRow(const rclcpp::Time& stamp, double scan_dt_ms, size_t drops,
-                                double t_odom_ms) {
-    if (!diag_csv_.is_open()) {
-        return;
-    }
-    diag_csv_ << std::fixed << std::setprecision(6) << stamp.seconds() << ','
-              << std::setprecision(3) << scan_dt_ms << ',' << drops << ','
-              << diag_.n_in << ',' << diag_.n_ds << ','
-              << diag_.t_gicp_ms << ',' << t_odom_ms << ','
-              << (diag_.converged ? 1 : 0) << ',' << diag_.iterations << ','
-              << diag_.num_inliers << ',' << diag_.inlier_pct << ',' << diag_.condition << ','
-              << diag_.buf_lag_ms << ',' << (diag_.lookup_miss ? 1 : 0) << ','
-              << diag_.innov_t << ',' << diag_.innov_r << ','
-              << diag_.innov_x << ',' << diag_.innov_y << ',' << diag_.innov_yaw << ','
-              << diag_.dr_delta_t << ',' << diag_.dr_delta_r << ','
-              << diag_.mahal_d2 << ',' << diag_.mahal_thr << ','
-              << (diag_.passed ? 1 : 0) << ',' << diag_.gate_failed << ','
-              << diag_.fallback << ',' << diag_.consec_fail << ','
-              << (diag_.anchor_reset ? 1 : 0) << ','
-              << diag_.anchor_age << ',' << diag_.anchor_reason << ','
-              << (diag_.gt_valid ? 1 : 0) << ',' << diag_.gt_dx << ',' << diag_.gt_dy << ','
-              << diag_.gt_dyaw << ',' << diag_.gt_dist << ','
-              << diag_.mo_x << ',' << diag_.mo_y << ',' << diag_.mo_yaw << ','
-              << diag_.init_state << ','
-              << diag_.prov_x << ',' << diag_.prov_y << ',' << diag_.prov_yaw << ','
-              << diag_.lc_rejected << ','
-              << diag_.reloc_cands << ',' << diag_.reloc_attempt << ','
-              << diag_.reloc_success << ','
-              << diag_.t_odom_cpu_ms << ',' << diag_.dr_wait_ms << '\n';
-    diag_csv_.flush();
-}
-
 void GicpSlamNode::reportPipelineHealthIfDue() {
-    constexpr double kPeriod = 5.0;  // wall-clock reporting window [s]
-
-    const auto now = std::chrono::steady_clock::now();
-    const double elapsed = std::chrono::duration<double>(now - instr_window_start_).count();
-    if (elapsed < kPeriod) {
-        return;
-    }
-
-    // Cross-thread counters: twist stats live under dr_mutex_ (onTwist writes them);
-    // scan drops under odom_mutex_ (onPointCloud writes them). Snapshot+reset each
-    // under its own lock. The worker holds neither lock when it calls this.
-    size_t twists;
-    double twist_gap_max;
+    // Snapshot the two cross-thread counters under their respective locks before
+    // delegating to DiagnosticsLog, which holds no mutexes itself.
+    size_t twists_snap;
+    double twist_gap_max_snap;
     {
         std::lock_guard<std::mutex> dr_lock(dr_mutex_);
-        twists               = instr_twists_;
-        twist_gap_max        = instr_twist_gap_max_;
-        instr_twists_        = 0;
-        instr_twist_gap_max_ = 0.0;
+        twists_snap             = diag_log_.twists;
+        twist_gap_max_snap      = diag_log_.twist_gap_max;
+        diag_log_.twists        = 0;
+        diag_log_.twist_gap_max = 0.0;
     }
-    size_t scan_drops;
+    size_t scan_drops_snap;
     {
         std::lock_guard<std::mutex> odom_lock(odom_mutex_);
-        scan_drops        = instr_scan_drops_;
-        instr_scan_drops_ = 0;
+        scan_drops_snap      = diag_log_.scan_drops;
+        diag_log_.scan_drops = 0;
     }
-
-    const double duty     = 100.0 * (instr_busy_ns_ * 1e-9) / elapsed;
-    const double cpu_duty  = 100.0 * (instr_cpu_ns_ * 1e-9) / elapsed;
-    const double scan_hz  = instr_scans_ / elapsed;
-    const double twist_hz = twists / elapsed;
-    const double lag_mean_ms =
-        instr_scans_ ? 1000.0 * instr_lag_sum_ / static_cast<double>(instr_scans_) : 0.0;
-
-    // wall duty >> cpu duty means the worker was stalled (off-CPU). graph-wait and
-    // dr-wait attribute that stall to mutex blocking; whatever remains is preemption.
-    HB_DEBUG(this,
-        "Pipeline health [{:.1f}s]: scans {} ({:.1f} Hz, {} dropped), odom duty {:.0f}% "
-        "(cpu {:.0f}%), graph-wait {:.0f}ms, dr-wait {:.0f}ms, buffer lag mean {:.0f}ms "
-        "max {:.0f}ms, lookup misses {}, twists {} ({:.1f} Hz, max gap {:.0f}ms), "
-        "odom failures {}, anchor resets {}",
-        elapsed, instr_scans_, scan_hz, scan_drops, duty, cpu_duty,
-        instr_graph_wait_ns_ * 1e-6, instr_dr_wait_ns_ * 1e-6,
-        lag_mean_ms, 1000.0 * instr_lag_max_,
-        instr_lookup_miss_, twists, twist_hz, 1000.0 * twist_gap_max,
-        instr_odom_fail_, instr_anchor_reset_);
-
-    instr_window_start_ = now;
-    instr_busy_ns_      = 0.0;
-    instr_cpu_ns_       = 0.0;
-    instr_graph_wait_ns_ = 0.0;
-    instr_dr_wait_ns_   = 0.0;
-    instr_scans_        = 0;
-    instr_lag_sum_      = 0.0;
-    instr_lag_max_      = 0.0;
-    instr_lookup_miss_  = 0;
-    instr_odom_fail_    = 0;
-    instr_anchor_reset_ = 0;
+    diag_log_.reportIfDue(get_logger(), twists_snap, twist_gap_max_snap, scan_drops_snap);
 }
 
 // ---------------------------------------------------------------------------
@@ -910,8 +816,8 @@ void GicpSlamNode::onPointCloud(
     {
         std::lock_guard<std::mutex> lk(odom_mutex_);
         if (pending_scan_) {
-            ++instr_scan_drops_;  // overwrote an unprocessed scan (load-shed)
-            ++scan_drops_total_;  // monotonic, for the per-scan diagnostics delta
+            ++diag_log_.scan_drops;  // overwrote an unprocessed scan (load-shed)
+            ++diag_log_.scan_drops_total;  // monotonic, for the per-scan diagnostics delta
         }
         pending_scan_ = msg;
     }
@@ -956,9 +862,9 @@ void GicpSlamNode::odomThreadFunc() {
         const auto t0 = std::chrono::steady_clock::now();
         const double cpu0 = threadCpuSeconds();
         processScan(msg);
-        instr_busy_ns_ += std::chrono::duration<double, std::nano>(
+        diag_log_.busy_ns += std::chrono::duration<double, std::nano>(
             std::chrono::steady_clock::now() - t0).count();
-        instr_cpu_ns_ += (threadCpuSeconds() - cpu0) * 1e9;
+        diag_log_.cpu_ns += (threadCpuSeconds() - cpu0) * 1e9;
         reportPipelineHealthIfDue();
     }
 }
@@ -999,11 +905,11 @@ void GicpSlamNode::processScan(
     {
         std::lock_guard<std::mutex> dr_lock(dr_mutex_);
         twist_now = last_twist_;
-        ++instr_scans_;
+        ++diag_log_.scans;
         if (const auto latest = pose_buffer_.latestStamp()) {
             const double lag = (scan_stamp - *latest).seconds();
-            instr_lag_sum_ += lag;
-            instr_lag_max_  = std::max(instr_lag_max_, lag);
+            diag_log_.lag_sum += lag;
+            diag_log_.lag_max  = std::max(diag_log_.lag_max, lag);
         }
     }
 
@@ -1060,12 +966,12 @@ void GicpSlamNode::processScan(
     const bool failure_reset_requested = processLidarOdometry(cloud_base, scan_stamp);
     // Thread-CPU time of the (graph-lock-free) odom path. If t_odom_ms (wall) far
     // exceeds this, the worker was stalled inside a lock-free section -> preemption
-    // (or the dr_mutex_ wait captured in diag_.dr_wait_ms).
-    diag_.t_odom_cpu_ms = (threadCpuSeconds() - t_odom_cpu0) * 1000.0;
+    // (or the dr_mutex_ wait captured in diag_log_.current.dr_wait_ms).
+    diag_log_.current.t_odom_cpu_ms = (threadCpuSeconds() - t_odom_cpu0) * 1000.0;
 
     // Append one diagnostics row (no-op unless diag_csv_path is set). scan_dt and
     // drops are derived where the input-side counters are accessible; the
-    // remaining fields were populated by processLidarOdometry into diag_.
+    // remaining fields were populated by processLidarOdometry into diag_log_.current.
     writeScanDiagnostics(scan_stamp, t_odom0);
 
     // Publish the registered lidar frame in odom frame if there are subscribers.
@@ -1198,34 +1104,34 @@ void GicpSlamNode::processScan(
 
 void GicpSlamNode::writeScanDiagnostics(const rclcpp::Time& scan_stamp,
                                         std::chrono::steady_clock::time_point t_odom_start) {
-    if (!diag_csv_.is_open()) {
+    if (!diag_log_.isOpen()) {
         return;
     }
 
     const double t_odom_ms = std::chrono::duration<double, std::milli>(
         std::chrono::steady_clock::now() - t_odom_start).count();
     const double now_s   = scan_stamp.seconds();
-    const double scan_dt = (diag_last_scan_stamp_ > 0.0)
-        ? 1000.0 * (now_s - diag_last_scan_stamp_) : 0.0;
-    diag_last_scan_stamp_ = now_s;
+    const double scan_dt = (diag_log_.last_scan_stamp > 0.0)
+        ? 1000.0 * (now_s - diag_log_.last_scan_stamp) : 0.0;
+    diag_log_.last_scan_stamp = now_s;
     size_t drops_now;
     {
         std::lock_guard<std::mutex> odom_lock(odom_mutex_);
-        drops_now = scan_drops_total_;
+        drops_now = diag_log_.scan_drops_total;
     }
-    const size_t drops = drops_now - diag_last_drops_;
-    diag_last_drops_ = drops_now;
+    const size_t drops = drops_now - diag_log_.last_drops;
+    diag_log_.last_drops = drops_now;
 
     // Cumulative count of loop closures blocked by the consistency gate (LC
     // thread). A step between rows marks a blocked closure near that scan.
-    diag_.lc_rejected = lc_rejected_count_.load(std::memory_order_relaxed);
+    diag_log_.current.lc_rejected = lc_rejected_count_.load(std::memory_order_relaxed);
 
     // Map re-lock recovery counters (init/recovery thread). reloc_cands is the
     // warranted-candidate count at the last sweep pass; the attempt/success
     // counts are cumulative -- a step marks a BEV recovery attempt / re-anchor.
-    diag_.reloc_cands   = reloc_cands_count_.load(std::memory_order_relaxed);
-    diag_.reloc_attempt = reloc_attempt_count_.load(std::memory_order_relaxed);
-    diag_.reloc_success = reloc_success_count_.load(std::memory_order_relaxed);
+    diag_log_.current.reloc_cands   = reloc_cands_count_.load(std::memory_order_relaxed);
+    diag_log_.current.reloc_attempt = reloc_attempt_count_.load(std::memory_order_relaxed);
+    diag_log_.current.reloc_success = reloc_success_count_.load(std::memory_order_relaxed);
 
     // Ground-truth drift: compare the (final) lidar-odom pose against the
     // time-aligned truth pose. gt_align_ removes the constant offset between
@@ -1242,11 +1148,11 @@ void GicpSlamNode::writeScanDiagnostics(const rclcpp::Time& scan_stamp,
         }
         const Eigen::Isometry3d gt_in_odom = gt_align_ * (*gt_opt);
         const Eigen::Isometry3d T_err = gt_in_odom.inverse() * last_lidar_odom_pose_;
-        diag_.gt_valid = true;
-        diag_.gt_dx    = T_err.translation().x();
-        diag_.gt_dy    = T_err.translation().y();
-        diag_.gt_dyaw  = std::atan2(T_err.linear()(1, 0), T_err.linear()(0, 0));
-        diag_.gt_dist  = T_err.translation().head<2>().norm();
+        diag_log_.current.gt_valid = true;
+        diag_log_.current.gt_dx    = T_err.translation().x();
+        diag_log_.current.gt_dy    = T_err.translation().y();
+        diag_log_.current.gt_dyaw  = std::atan2(T_err.linear()(1, 0), T_err.linear()(0, 0));
+        diag_log_.current.gt_dist  = T_err.translation().head<2>().norm();
     }
 
     // Map->odom correction (SLAM/localization layer) and init state. A healthy
@@ -1254,17 +1160,18 @@ void GicpSlamNode::writeScanDiagnostics(const rclcpp::Time& scan_stamp,
     // event, to be correlated with init-state / hypothesis changes.
     {
         std::lock_guard<std::mutex> tf_lock(tf_mutex_);
-        diag_.mo_x   = T_map_odom_.translation().x();
-        diag_.mo_y   = T_map_odom_.translation().y();
-        diag_.mo_yaw = std::atan2(T_map_odom_.linear()(1, 0), T_map_odom_.linear()(0, 0));
-        diag_.prov_x   = T_provisional_offset_.translation().x();
-        diag_.prov_y   = T_provisional_offset_.translation().y();
-        diag_.prov_yaw = std::atan2(T_provisional_offset_.linear()(1, 0),
+        diag_log_.current.mo_x   = T_map_odom_.translation().x();
+        diag_log_.current.mo_y   = T_map_odom_.translation().y();
+        diag_log_.current.mo_yaw =
+            std::atan2(T_map_odom_.linear()(1, 0), T_map_odom_.linear()(0, 0));
+        diag_log_.current.prov_x   = T_provisional_offset_.translation().x();
+        diag_log_.current.prov_y   = T_provisional_offset_.translation().y();
+        diag_log_.current.prov_yaw = std::atan2(T_provisional_offset_.linear()(1, 0),
                                     T_provisional_offset_.linear()(0, 0));
     }
-    diag_.init_state = static_cast<int>(init_state_.load());
+    diag_log_.current.init_state = static_cast<int>(init_state_.load());
 
-    writeDiagRow(scan_stamp, scan_dt, drops, t_odom_ms);
+    diag_log_.writeCsvRow(scan_stamp, scan_dt, drops, t_odom_ms);
 }
 
 // ---------------------------------------------------------------------------
@@ -1358,8 +1265,8 @@ bool GicpSlamNode::processLidarOdometry(
 
     small_gicp::PointCloud::Ptr source_cloud = cloud_base;
 
-    diag_ = OdomDiag{};
-    diag_.n_in = cloud_base->size();
+    diag_log_.current = DiagnosticsLog::OdomDiag{};
+    diag_log_.current.n_in = cloud_base->size();
 
     profile_scope("odom_downsample");
     if (odom_frame_voxel_size_ > 0.0) {
@@ -1374,7 +1281,7 @@ bool GicpSlamNode::processLidarOdometry(
     if (preprocessed->empty()) {
         return false;
     }
-    diag_.n_ds = preprocessed->size();
+    diag_log_.current.n_ds = preprocessed->size();
 
     // Snapshot the DR pose at the scan stamp and the gate covariance together
     // under dr_mutex_; the lock is released before GICP runs.
@@ -1391,8 +1298,8 @@ bool GicpSlamNode::processLidarOdometry(
     const Eigen::Isometry3d T_dr_delta =
         T_anchor_dr_at_last_odom_.inverse() * T_dr_at_scan;
     const Eigen::Isometry3d T_init = T_anchor_base_last * T_dr_delta;
-    diag_.dr_delta_t = T_dr_delta.translation().norm();
-    diag_.dr_delta_r = Eigen::AngleAxisd(T_dr_delta.linear()).angle();
+    diag_log_.current.dr_delta_t = T_dr_delta.translation().norm();
+    diag_log_.current.dr_delta_r = Eigen::AngleAxisd(T_dr_delta.linear()).angle();
 
     profile_scope("odom_gicp");
     small_gicp::RegistrationSetting setting;
@@ -1404,7 +1311,7 @@ bool GicpSlamNode::processLidarOdometry(
     const auto t_gicp0 = std::chrono::steady_clock::now();
     RegistrationResult gicp = lidar_utils::registerRaw(
         *anchor_gicp_map_, *preprocessed, T_init, setting);
-    diag_.t_gicp_ms = std::chrono::duration<double, std::milli>(
+    diag_log_.current.t_gicp_ms = std::chrono::duration<double, std::milli>(
         std::chrono::steady_clock::now() - t_gicp0).count();
 
     profile_scope("odom_quality");
@@ -1428,12 +1335,12 @@ bool GicpSlamNode::processLidarOdometry(
             *anchor_coarse_gicp_map_, *preprocessed, T_init, coarse_setting);
         const auto refined = lidar_utils::registerRaw(
             *anchor_gicp_map_, *preprocessed, coarse.T_target_source, setting);
-        diag_.t_gicp_ms += std::chrono::duration<double, std::milli>(
+        diag_log_.current.t_gicp_ms += std::chrono::duration<double, std::milli>(
             std::chrono::steady_clock::now() - t_fb0).count();
 
         const OdomGateResult refined_gate =
             evaluateOdomGate(refined, T_init, sigma_dr_gate_snap);
-        diag_.fallback = refined_gate.passed ? 2 : 1;
+        diag_log_.current.fallback = refined_gate.passed ? 2 : 1;
         if (refined_gate.passed) {
             gicp = refined;
             gate = refined_gate;
@@ -1443,26 +1350,26 @@ bool GicpSlamNode::processLidarOdometry(
     const double gicp_condition = gate.condition;
     const Info6d cov_anchor     = gate.cov_anchor;
     bool         passed         = gate.passed;
-    diag_.gate_failed   = gate.gate_failed;
-    diag_.mahal_d2      = gate.mahal_d2;
-    diag_.mahal_thr     = mahal_threshold_;
-    diag_.anchor_age    = anchor_age_;     // successful regs vs current anchor before this scan
-    diag_.anchor_reason = anchor_reason_;
+    diag_log_.current.gate_failed   = gate.gate_failed;
+    diag_log_.current.mahal_d2      = gate.mahal_d2;
+    diag_log_.current.mahal_thr     = mahal_threshold_;
+    diag_log_.current.anchor_age    = anchor_age_;
+    diag_log_.current.anchor_reason = anchor_reason_;
 
     // Diagnostics from the final (possibly fallback-refined) result. The
     // innovation is the per-scan correction the lidar applies on top of DR.
     {
         const Eigen::Isometry3d innov = T_init.inverse() * gicp.T_target_source;
-        diag_.converged   = gicp.converged;
-        diag_.iterations  = gicp.iterations;
-        diag_.num_inliers = gicp.num_inliers;
-        diag_.inlier_pct  = gicp.inlier_percent;
-        diag_.condition   = gicp_condition;
-        diag_.innov_t     = innov.translation().norm();
-        diag_.innov_r     = Eigen::AngleAxisd(innov.linear()).angle();
-        diag_.innov_x     = innov.translation().x();
-        diag_.innov_y     = innov.translation().y();
-        diag_.innov_yaw   = std::atan2(innov.linear()(1, 0), innov.linear()(0, 0));
+        diag_log_.current.converged   = gicp.converged;
+        diag_log_.current.iterations  = gicp.iterations;
+        diag_log_.current.num_inliers = gicp.num_inliers;
+        diag_log_.current.inlier_pct  = gicp.inlier_percent;
+        diag_log_.current.condition   = gicp_condition;
+        diag_log_.current.innov_t     = innov.translation().norm();
+        diag_log_.current.innov_r     = Eigen::AngleAxisd(innov.linear()).angle();
+        diag_log_.current.innov_x     = innov.translation().x();
+        diag_log_.current.innov_y     = innov.translation().y();
+        diag_log_.current.innov_yaw   = std::atan2(innov.linear()(1, 0), innov.linear()(0, 0));
     }
 
     if (!passed) {
@@ -1471,7 +1378,7 @@ bool GicpSlamNode::processLidarOdometry(
     }
 
     T_anchor_dr_at_last_odom_ = T_dr_at_scan;
-    diag_.passed = passed;
+    diag_log_.current.passed = passed;
     last_scan_registered_ = passed;
     if (passed) {
         updateOdomStateOnSuccess(gicp, cov_anchor, sigma_dr_gate_snap, stamp);
@@ -1500,14 +1407,14 @@ GicpSlamNode::DrAtScan GicpSlamNode::snapshotDrAtScan(const rclcpp::Time& stamp)
     std::lock_guard<std::mutex> dr_lock(dr_mutex_);
     const double dr_wait_ns = std::chrono::duration<double, std::nano>(
         std::chrono::steady_clock::now() - dr_wt0).count();
-    diag_.dr_wait_ms += dr_wait_ns * 1e-6;
-    instr_dr_wait_ns_ += dr_wait_ns;
+    diag_log_.current.dr_wait_ms += dr_wait_ns * 1e-6;
+    diag_log_.dr_wait_ns += dr_wait_ns;
     const auto T_dr_opt = pose_buffer_.lookup(stamp);
     if (T_dr_opt) {
         out.T_dr_at_scan = *T_dr_opt;
     } else {
-        ++instr_lookup_miss_;
-        diag_.lookup_miss = true;
+        ++diag_log_.lookup_miss;
+        diag_log_.current.lookup_miss = true;
         const auto earliest = pose_buffer_.earliestStamp();
         if (earliest && stamp < *earliest) {
             HB_WARN_THROTTLE(this, get_clock(), 5000,
@@ -1530,7 +1437,7 @@ GicpSlamNode::DrAtScan GicpSlamNode::snapshotDrAtScan(const rclcpp::Time& stamp)
     }
     out.sigma_dr_gate = sigma_dr_gate_;
     if (const auto latest = pose_buffer_.latestStamp()) {
-        diag_.buf_lag_ms = 1000.0 * (stamp - *latest).seconds();
+        diag_log_.current.buf_lag_ms = 1000.0 * (stamp - *latest).seconds();
     }
     return out;
 }
@@ -1540,7 +1447,7 @@ void GicpSlamNode::updateOdomStateOnSuccess(const RegistrationResult& gicp,
                                             const Info6d& sigma_dr_gate_snap,
                                             const rclcpp::Time& stamp) {
     consecutive_failures_      = 0;
-    diag_.consec_fail          = 0;
+    diag_log_.current.consec_fail          = 0;
     ++anchor_age_;  // one more successful registration against the current anchor
 
     // Lidar odom pose in odom frame: T_odom_anchor * T_anchor_base_gicp
@@ -1595,8 +1502,8 @@ bool GicpSlamNode::updateOdomStateOnFailure(const RegistrationResult& gicp,
                                             const Eigen::Isometry3d& T_init,
                                             const rclcpp::Time& stamp) {
     consecutive_failures_++;
-    ++instr_odom_fail_;
-    diag_.consec_fail = consecutive_failures_;
+    ++diag_log_.odom_fail;
+    diag_log_.current.consec_fail = consecutive_failures_;
 
     // Best estimate: last known pose + DR delta since then (same as T_init)
     last_lidar_odom_pose_ = T_odom_anchor_ * T_init;
@@ -1623,11 +1530,11 @@ bool GicpSlamNode::updateOdomStateOnFailure(const RegistrationResult& gicp,
                      "Lidar odom quality gate failed (failures: {} / {}, inlier %: {:.2f}, "
                      "cond: {:.2f}, buffer lag: {:.0f}ms, innovation: {:.3f}m {:.3f}rad)",
                      consecutive_failures_, max_consecutive_failures_, gicp.inlier_percent,
-                     diag_.condition, 1000.0 * buf_lag, innov_t, innov_r);
+                     diag_log_.current.condition, 1000.0 * buf_lag, innov_t, innov_r);
 
     if (consecutive_failures_ >= max_consecutive_failures_) {
-        ++instr_anchor_reset_;  // Phase 0: drift-seam-inducing failure reset
-        diag_.anchor_reset = true;
+        ++diag_log_.anchor_reset;  // Phase 0: drift-seam-inducing failure reset
+        diag_log_.current.anchor_reset = true;
         HB_WARN(this, "Anchor reset after {} consecutive failures.", consecutive_failures_);
         return true;
     }
@@ -1862,7 +1769,7 @@ void GicpSlamNode::writeNode(NodeCreateRequest& req) {
         // with node placement even when T_odom_anchor_ moved between nodes (e.g. a
         // failure reset or an in-place rotation refresh). Also used for diagnostics.
         const Eigen::Isometry3d prev_node_anchor_odom = latest_node_anchor_odom_pose_;
-        const bool diag_node = diag_csv_.is_open();
+        const bool diag_node = diag_log_.isOpen();
         Eigen::Isometry3d diag_prev_pose_pre = Eigen::Isometry3d::Identity();
         Eigen::Isometry3d diag_mo_pre        = Eigen::Isometry3d::Identity();
         if (diag_node) {

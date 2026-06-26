@@ -24,6 +24,7 @@ find_package(visualization_msgs REQUIRED)
 
 add_library(${PROJECT_NAME} SHARED
   src/bev_image.cpp
+  src/diagnostics.cpp
   src/gicp_slam_node.cpp
   src/lidar_utils.cpp
   src/serialization.cpp

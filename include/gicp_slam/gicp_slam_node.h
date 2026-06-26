@@ -32,7 +32,6 @@
 #include <atomic>
 #include <chrono>
 #include <condition_variable>
-#include <fstream>
 #include <limits>
 #include <memory>
 #include <mutex>
@@ -66,6 +65,7 @@
 #include <visualization_msgs/msg/marker_array.hpp>
 
 #include <gicp_slam/bev_image.h>
+#include <gicp_slam/diagnostics.h>
 #include <gicp_slam/slam_graph.h>
 #include <gicp_slam/types.h>
 
@@ -735,98 +735,12 @@ private:
     int    consecutive_failures_ = 0;
     size_t odom_scan_count_     = 0;  // for odom profiler print interval
 
-    // --- Pipeline health instrumentation ---
-    // Accumulated over a wall-clock window and reported by reportPipelineHealthIfDue().
-    // The worker-thread fields below are touched only by odomThreadFunc/processScan
-    // and need no lock. instr_twists_/instr_twist_gap_max_ are written by onTwist
-    // under dr_mutex_; instr_scan_drops_ is written by onPointCloud under odom_mutex_;
-    // the report reads/resets each under the corresponding lock.
-    std::chrono::steady_clock::time_point instr_window_start_{};
-    double instr_busy_ns_       = 0.0;  // wall-clock ns inside processScan this window
-    double instr_cpu_ns_        = 0.0;  // worker thread-CPU ns inside processScan this window
-    double instr_graph_wait_ns_ = 0.0;  // worker wait to acquire graph_mutex_ this window
-    double instr_dr_wait_ns_    = 0.0;  // worker wait to acquire dr_mutex_ this window
-    size_t instr_scans_         = 0;    // scans processed this window
-    double instr_lag_sum_       = 0.0;  // sum of scan-stamp - newest-twist lag [s]
-    double instr_lag_max_       = 0.0;  // max lag this window [s]
-    size_t instr_lookup_miss_   = 0;    // pose-buffer lookup misses this window
-    size_t instr_odom_fail_     = 0;    // odom quality-gate failures this window
-    size_t instr_anchor_reset_  = 0;    // failure-triggered re-anchors (drift seams)
-    size_t instr_scan_drops_    = 0;    // scans dropped at the input (keep-latest shed)
-    size_t scan_drops_total_    = 0;    // monotonic drop count (for per-scan diag delta)
-    size_t instr_twists_        = 0;    // twist msgs this window
-    double instr_twist_gap_max_ = 0.0;  // max twist inter-arrival this window [s]
+    // --- Diagnostics (pipeline health + per-scan CSV) ---
+    DiagnosticsLog diag_log_;
+    std::string    diag_csv_path_;  // parameter binding target; passed to diag_log_.openCsv()
 
-    // Emit a periodic pipeline-health summary (worker duty cycle, buffer lag,
-    // twist/scan rates, drops, failures) and reset the window. Called by the worker.
+    // Snapshot cross-thread counters under their locks, then delegate to diag_log_.
     void reportPipelineHealthIfDue();
-
-    // --- Per-scan odometry diagnostics (CSV) ---
-    // Disabled unless diag_csv_path_ is non-empty. The CSV is opened once at
-    // startup and one row is appended per scan that runs the odometry quality
-    // gate. All access is from the odom worker thread, so no lock is needed.
-    // Captures per-scan timing, point counts, GICP quality, the innovation
-    // (GICP result vs DR initial guess) and DR motion since the last GICP, and
-    // the quality-gate outcome -- enough to separate DR-bias accumulation,
-    // degenerate geometry, and CPU-load starvation as failure causes offline.
-    struct OdomDiag {
-        bool   converged    = false;
-        size_t iterations   = 0;
-        size_t num_inliers  = 0;
-        double inlier_pct   = 0.0;
-        double condition    = 0.0;    // GICP Hessian condition number
-        double buf_lag_ms   = 0.0;    // scan stamp behind newest integrated twist
-        bool   lookup_miss  = false;  // scan stamp not covered by the pose buffer
-        double innov_t      = 0.0;    // |GICP - initial guess| translation [m]
-        double innov_r      = 0.0;    // |GICP - initial guess| rotation [rad]
-        double innov_x      = 0.0;    // signed innovation x in base frame [m]
-        double innov_y      = 0.0;    // signed innovation y in base frame [m]
-        double innov_yaw    = 0.0;    // signed innovation yaw [rad]
-        bool   gt_valid     = false;  // ground-truth pose available at this scan
-        double gt_dx        = 0.0;    // lidar-odom drift vs truth, x [m]
-        double gt_dy        = 0.0;    // lidar-odom drift vs truth, y [m]
-        double gt_dyaw      = 0.0;    // lidar-odom drift vs truth, yaw [rad]
-        double gt_dist      = 0.0;    // lidar-odom drift vs truth, |xy| [m]
-        double mo_x         = 0.0;    // map->odom correction translation x [m]
-        double mo_y         = 0.0;    // map->odom correction translation y [m]
-        double mo_yaw       = 0.0;    // map->odom correction yaw [rad]
-        int    init_state   = 0;      // localization init state (NONE..FOUND)
-        double prov_x       = 0.0;    // provisional offset translation x [m] (PARTIAL)
-        double prov_y       = 0.0;    // provisional offset translation y [m] (PARTIAL)
-        double prov_yaw     = 0.0;    // provisional offset yaw [rad] (PARTIAL)
-        double dr_delta_t   = 0.0;    // DR translation since last GICP guess [m]
-        double dr_delta_r   = 0.0;    // DR rotation since last GICP guess [rad]
-        double mahal_d2     = -1.0;   // Mahalanobis D^2 vs DR; -1 if not evaluated
-        double mahal_thr    = 0.0;
-        bool   passed       = false;
-        int    gate_failed  = 0;      // 0 none, 1 converge, 2 inlier, 3 cond, 4 mahal
-        int    fallback     = 0;      // 0 not used, 1 used+failed, 2 used+rescued
-        int    consec_fail  = 0;
-        bool   anchor_reset = false;  // this scan triggered a failure-reset
-        size_t anchor_age   = 0;      // successful regs against current anchor before this scan
-        int    anchor_reason = 0;     // why current anchor was built: 0 startup, 1 node, 2 failure
-        size_t n_in         = 0;      // input points (base frame, pre-downsample)
-        size_t n_ds         = 0;      // points after frame voxel downsample
-        double t_gicp_ms    = 0.0;    // GICP registration time (wall)
-        double t_odom_cpu_ms = 0.0;   // worker thread-CPU time inside processLidarOdometry
-        double dr_wait_ms    = 0.0;   // worker wait to acquire dr_mutex_ this scan
-        uint64_t lc_rejected = 0;     // cumulative loop closures blocked by consistency gate
-        int      reloc_cands   = 0;   // warranted map re-lock candidates at last sweep pass
-        uint64_t reloc_attempt = 0;   // cumulative BEV re-lock attempts
-        uint64_t reloc_success = 0;   // cumulative successful re-lock re-anchors
-    } diag_;
-
-    std::string   diag_csv_path_;  // CSV output path; empty = disabled
-    std::ofstream diag_csv_;       // open only when diagnostics enabled
-    double        diag_last_scan_stamp_ = 0.0;  // previous logged scan stamp [s]
-    size_t        diag_last_drops_      = 0;    // scan_drops_total_ at previous row
-
-    // Open the diagnostics CSV and write the header (no-op if path is empty).
-    void openDiagCsv();
-    // Append one row from diag_ plus the per-scan timing/count fields. Called by
-    // processScan after processLidarOdometry; no-op when the CSV is closed.
-    void writeDiagRow(const rclcpp::Time& stamp, double scan_dt_ms, size_t drops,
-                      double t_odom_ms);
 
     // Best available lidar odom pose in odom frame. Updated by processLidarOdometry
     // on every scan: GICP result on success, last-GICP + DR delta on failure.
