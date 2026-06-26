@@ -338,6 +338,41 @@ void GicpSlamNode::onInit() {
                    "supporter than any rival, so corroboration breaks ties")
                    .min(0.0).max(100.0).dynamic().declare();
 
+    params_->param(&reloc_ref_buffer_nodes_, "reloc_ref_buffer_nodes", 5,
+                   "Map re-lock: number of nodes immediately older than the query, in sequence "
+                   "order, kept OUT of the reference BEV template so the query cannot self-match "
+                   "its own drifted neighbors")
+                   .min(1).max(200).dynamic().declare();
+    params_->param(&reloc_topo_hops_, "reloc_topo_hops", 4,
+                   "Map re-lock: a failed-LC candidate counts as a genuine revisit only if its "
+                   "ALL_REAL graph hop distance from the query exceeds this (a loop closure "
+                   "shortcuts topology)")
+                   .min(1).max(50).dynamic().declare();
+    params_->param(&reloc_partition_hops_, "reloc_partition_hops", 3,
+                   "Map re-lock: radius (ODOMETRY_ONLY graph hops from the query) of the diverged "
+                   "cluster re-anchored together on a successful relock")
+                   .min(1).max(50).dynamic().declare();
+    params_->param(&reloc_min_interval_sec_, "reloc_min_interval_sec", 5.0,
+                   "Map re-lock: minimum interval [s, node clock] between heavy BEV recovery "
+                   "attempts, so the sweep never starves the odom worker under load")
+                   .min(0.0).max(600.0).dynamic().declare();
+    params_->param(&reloc_attempt_trans_, "reloc_attempt_trans", 1.0,
+                   "Map re-lock: reference-node translation move [m] that re-permits a previously "
+                   "failed BEV attempt for the same query")
+                   .min(0.0).max(50.0).dynamic().declare();
+    params_->param(&reloc_attempt_rot_, "reloc_attempt_rot", 0.5,
+                   "Map re-lock: reference-node rotation move [rad] that re-permits a previously "
+                   "failed BEV attempt for the same query")
+                   .min(0.0).max(M_PI).dynamic().declare();
+    params_->param(&reloc_min_supporters_, "reloc_min_supporters", 2,
+                   "Map re-lock: diverged-cluster nodes (including the query) that must "
+                   "corroborate a hypothesis to accept a re-anchor; >= 2 mirrors the FOUND bar")
+                   .min(1).max(50).dynamic().declare();
+    params_->param(&reloc_ncc_margin_, "reloc_ncc_margin", 0.0,
+                   "Map re-lock: minimum NCC score margin between the best and second-best BEV "
+                   "peak to accept; 0 disables the ambiguity check")
+                   .min(0.0).max(1.0).dynamic().declare();
+
     // Re-initialize the pose buffer with the configured window size.
     pose_buffer_ = hatchbed_common::transforms::PoseBuffer(pose_buffer_max_age_);
     gt_buffer_   = hatchbed_common::transforms::PoseBuffer(pose_buffer_max_age_);
@@ -457,10 +492,25 @@ void GicpSlamNode::onInit() {
         }
     }
 
+    // The init/recovery thread always runs: with a loaded map it first performs
+    // global localization (STARTUP -> FOUND), then in every mode it runs the
+    // self-driven map re-lock recovery sweep. init_running_ gates only the
+    // pre-FOUND search phase, so it is set only when a map was loaded.
     if (loaded_graph) {
         init_state_ = InitState::STARTUP;
         init_running_ = true;
-        init_thread_ = std::thread(&GicpSlamNode::initThreadFunc, this);
+    }
+    init_thread_ = std::thread(&GicpSlamNode::initThreadFunc, this);
+
+    // Recovery/init work is not latency-critical; demote to SCHED_IDLE so the
+    // odom worker and executor take priority on contested cores.
+    {
+        struct sched_param sp = {};
+        sp.sched_priority = 0;
+        const int rc = pthread_setschedparam(init_thread_.native_handle(), SCHED_IDLE, &sp);
+        if (rc != 0) {
+            HB_WARN(this, "Could not set init thread to SCHED_IDLE (rc={}); continuing.", rc);
+        }
     }
 }
 
@@ -471,16 +521,24 @@ GicpSlamNode::~GicpSlamNode() {
         odom_thread_.join();
     }
 
-    init_running_ = false;
-    init_cv_.notify_all();
-    if (init_thread_.joinable()) {
-        init_thread_.join();
-    }
-
+    // Join the LC thread before the recovery (init) thread: nothing should be
+    // mutating the graph once recovery winds down.
     lc_running_ = false;
     lc_cv_.notify_all();
     if (lc_thread_.joinable()) {
         lc_thread_.join();
+    }
+
+    // init_running_ only ends the pre-FOUND search phase; init_shutdown_ is what
+    // terminates the thread now that it lives past FOUND for the recovery sweep.
+    init_running_ = false;
+    {
+        std::lock_guard<std::mutex> lock(init_mutex_);
+        init_shutdown_ = true;
+    }
+    init_cv_.notify_all();
+    if (init_thread_.joinable()) {
+        init_thread_.join();
     }
 }
 
@@ -672,7 +730,8 @@ void GicpSlamNode::openDiagCsv() {
                  "innov_x,innov_y,innov_yaw,dr_delta_t,dr_delta_r,mahal_d2,mahal_thr,passed,"
                  "gate_failed,fallback,consec_fail,anchor_reset,anchor_age,anchor_reason,"
                  "gt_valid,gt_dx,gt_dy,gt_dyaw,gt_dist,mo_x,mo_y,mo_yaw,init_state,"
-                 "prov_x,prov_y,prov_yaw,lc_rejected\n";
+                 "prov_x,prov_y,prov_yaw,lc_rejected,"
+                 "reloc_cands,reloc_attempt,reloc_success,t_odom_cpu_ms,dr_wait_ms\n";
     diag_csv_.flush();
     HB_INFO(this, "Writing per-scan lidar-odometry diagnostics to {}", diag_csv_path_);
 }
@@ -702,7 +761,10 @@ void GicpSlamNode::writeDiagRow(const rclcpp::Time& stamp, double scan_dt_ms, si
               << diag_.mo_x << ',' << diag_.mo_y << ',' << diag_.mo_yaw << ','
               << diag_.init_state << ','
               << diag_.prov_x << ',' << diag_.prov_y << ',' << diag_.prov_yaw << ','
-              << diag_.lc_rejected << '\n';
+              << diag_.lc_rejected << ','
+              << diag_.reloc_cands << ',' << diag_.reloc_attempt << ','
+              << diag_.reloc_success << ','
+              << diag_.t_odom_cpu_ms << ',' << diag_.dr_wait_ms << '\n';
     diag_csv_.flush();
 }
 
@@ -937,6 +999,13 @@ void GicpSlamNode::processScan(
         // Cumulative count of loop closures blocked by the consistency gate (LC
         // thread). A step between rows marks a blocked closure near that scan.
         diag_.lc_rejected = lc_rejected_count_.load(std::memory_order_relaxed);
+
+        // Map re-lock recovery counters (init/recovery thread). reloc_cands is the
+        // warranted-candidate count at the last sweep pass; the attempt/success
+        // counts are cumulative -- a step marks a BEV recovery attempt / re-anchor.
+        diag_.reloc_cands   = reloc_cands_count_.load(std::memory_order_relaxed);
+        diag_.reloc_attempt = reloc_attempt_count_.load(std::memory_order_relaxed);
+        diag_.reloc_success = reloc_success_count_.load(std::memory_order_relaxed);
 
         // Ground-truth drift: compare the (final) lidar-odom pose against the
         // time-aligned truth pose. gt_align_ removes the constant offset between
@@ -2151,7 +2220,12 @@ void GicpSlamNode::initThreadFunc() {
     }
 
     if (aggregate_bev_.image.empty()) {
-        HB_WARN(this, "Init thread: no loaded nodes with point clouds; cannot build BEV map.");
+        // No loaded map (or no loaded clouds): there is nothing to globally
+        // localize against, so skip the search phase and run the self-driven
+        // map re-lock recovery sweep (which builds its own reference from older
+        // live nodes in full-SLAM mode).
+        HB_INFO(this, "Init thread: no loaded map BEV; running recovery sweep only.");
+        runRecoverySweep();
         return;
     }
     HB_INFO(this, "Init thread: BEV map image built: {}x{} pixels at {:.3f}m/pixel.",
@@ -2219,8 +2293,12 @@ void GicpSlamNode::initThreadFunc() {
         // 1. Wait for a new live node
         {
             std::unique_lock<std::mutex> lock(init_mutex_);
-            init_cv_.wait(lock, [this] { return !init_queue_.empty() || !init_running_; });
-            if (!init_running_ && init_queue_.empty()) return;
+            init_cv_.wait(lock, [this] {
+                return !init_queue_.empty() || !init_running_ || init_shutdown_; });
+            if (init_shutdown_) return;  // node is being destroyed
+            // Global-init phase is done (FOUND, or never started); fall through to
+            // the recovery sweep rather than exiting the thread.
+            if (!init_running_ && init_queue_.empty()) break;
 
             live_id = init_queue_.front().first;
             live_cloud = std::move(init_queue_.front().second);
@@ -2719,7 +2797,7 @@ void GicpSlamNode::initThreadFunc() {
                     }
                     lc_cv_.notify_one();
                 }
-                return;
+                break;  // global localization done; proceed to the recovery sweep
             }
 
             if (partial_anchor_changed) {
@@ -2743,6 +2821,412 @@ void GicpSlamNode::initThreadFunc() {
         HB_INFO(this, "Init node {} done in {:.0f} ms (queue depth {}, {} hypotheses).",
                 live_id, item_ms, queue_depth_after_pop, hypotheses_.size());
     }
+
+    // Global localization is complete (or was never needed); spend the rest of
+    // this thread's life running the self-driven map re-lock recovery sweep.
+    runRecoverySweep();
+}
+
+// ---------------------------------------------------------------------------
+// Map re-lock recovery sweep
+// ---------------------------------------------------------------------------
+
+void GicpSlamNode::runRecoverySweep() {
+    HB_INFO(this, "Started map re-lock recovery sweep.");
+
+    while (true) {
+        // Idle between iterations; wake early on shutdown. The heavy BEV pass is
+        // separately throttled by reloc_min_interval_sec_; the per-tick predicate
+        // is cheap and skipped entirely once a full pass finds nothing (see below).
+        {
+            std::unique_lock<std::mutex> lock(init_mutex_);
+            init_cv_.wait_for(lock, std::chrono::milliseconds(500),
+                              [this] { return init_shutdown_; });
+            if (init_shutdown_) return;
+        }
+
+        // Snapshot the ordered live ids and the graph state token under the lock.
+        std::vector<uint64_t> live_ids;
+        uint64_t gen = 0;
+        size_t   ncount = 0;
+        {
+            std::lock_guard<std::mutex> lock(graph_mutex_);
+            gen    = graph_->poseGeneration();
+            ncount = graph_->nodeCount();
+            for (const auto& [id, node] : graph_->nodes()) {
+                if (!node.is_loaded && !node.is_static) live_ids.push_back(id);
+            }
+        }
+        if (live_ids.empty()) continue;
+        std::sort(live_ids.begin(), live_ids.end());
+
+        // Drop the clean-node skip set whenever the graph changes (a new node or
+        // any pose-mutating optimize/transform), so divergence introduced by the
+        // change is re-evaluated.
+        if (gen != recovery_clean_gen_ || ncount != recovery_clean_count_) {
+            recovery_clean_gen_   = gen;
+            recovery_clean_count_ = ncount;
+            recovery_clean_ids_.clear();
+        }
+
+        // Advance the cursor to the next not-yet-clean live node, wrapping once.
+        // If every live node is clean, the whole graph is settled -> idle.
+        const size_t n = live_ids.size();
+        size_t start = 0;
+        while (start < n && live_ids[start] <= recovery_cursor_id_) ++start;
+        uint64_t query_id = 0;
+        bool have_query = false;
+        for (size_t k = 0; k < n; ++k) {
+            const uint64_t id = live_ids[(start + k) % n];
+            if (!recovery_clean_ids_.count(id)) { query_id = id; have_query = true; break; }
+        }
+        if (!have_query) continue;  // all clean
+        recovery_cursor_id_ = query_id;
+
+        const RecoveryOutcome outcome = recoveryStep(query_id);
+        if (outcome == RecoveryOutcome::kNoCandidate ||
+            outcome == RecoveryOutcome::kGated) {
+            recovery_clean_ids_.insert(query_id);
+        }
+    }
+}
+
+const BevImage& GicpSlamNode::recoveryReferenceBev(
+    const std::vector<const MapNode*>& refs, uint64_t pose_gen) {
+    std::vector<uint64_t> ids;
+    ids.reserve(refs.size());
+    for (const auto* n : refs) ids.push_back(n->id);
+    std::sort(ids.begin(), ids.end());
+
+    // Reuse the cache when neither the trusted membership nor the graph pose
+    // generation has changed since the last build. Otherwise rebuild from scratch
+    // (a rasterized aggregate cannot track pose shifts incrementally). The forward
+    // sweep usually changes membership by a single appended node, so this is the
+    // dominant (cheap) path only when poses are stable.
+    if (pose_gen == recovery_ref_gen_ && ids == recovery_ref_ids_ &&
+        !recovery_ref_bev_.image.empty()) {
+        return recovery_ref_bev_;
+    }
+    // Single-threaded: a low-priority background rebuild must not spawn a worker
+    // pool that competes with the odom worker.
+    recovery_ref_bev_ = buildAggregateBevImage(refs, bev_params_, /*num_threads=*/1);
+    recovery_ref_gen_ = pose_gen;
+    recovery_ref_ids_ = std::move(ids);
+    return recovery_ref_bev_;
+}
+
+GicpSlamNode::RecoveryOutcome GicpSlamNode::recoveryStep(uint64_t query_id) {
+    using Outcome = RecoveryOutcome;
+    // Snapshot structures filled under graph_mutex_, then used unlocked.
+    struct RefSnap {
+        uint64_t id;
+        Eigen::Isometry3d pose;
+        small_gicp::GaussianVoxelMap::Ptr gicp_map;
+        small_gicp::GaussianVoxelMap::Ptr coarse_gicp_map;
+    };
+    struct ClusterSnap {
+        uint64_t id;
+        Eigen::Isometry3d pose;
+        VoxelMap::Ptr leaf;                  // aliased under the lock; extracted unlocked
+        small_gicp::PointCloud::Ptr cloud;   // filled after the lock is released
+    };
+
+    std::vector<MapNode>  ref_nodes_bev;   // deep-copied pose + aliased leaf for BEV build
+    std::vector<RefSnap>  ref_nodes;       // for nearest-node GICP
+    std::vector<uint64_t> ref_ids;         // reference membership (recorded on failure)
+    std::unordered_set<uint64_t> distant_refs;  // refs topologically distant from the query
+    std::vector<uint64_t> cluster_ids;     // diverged cluster (re-anchored together)
+    std::vector<ClusterSnap> cluster_snaps;  // non-query cluster nodes for corroboration
+    VoxelMap::Ptr query_leaf;              // aliased under the lock; extracted unlocked
+    small_gicp::PointCloud::Ptr query_cloud;
+    Eigen::Isometry3d T_live_query = Eigen::Isometry3d::Identity();
+    uint64_t pose_gen = 0;
+
+    {
+        std::lock_guard<std::mutex> lock(graph_mutex_);
+        if (!graph_->hasNode(query_id)) return Outcome::kNoCandidate;
+        const MapNode& q = graph_->getNode(query_id);
+        if (q.is_loaded || q.is_static || !q.leaf_map) return Outcome::kNoCandidate;
+        T_live_query = lidar_utils::poseToIsometry(*q.pose);
+
+        // One bounded BFS each for the topological (ALL_REAL) and cluster
+        // (ODOMETRY_ONLY) tests, reused for every candidate/ref/cluster lookup
+        // below -- far cheaper than a graphDistance() call per node, and it bounds
+        // how long graph_mutex_ is held (which would otherwise block node creation).
+        const auto near_all = graph_->graphDistancesFrom(
+            query_id, reloc_topo_hops_, SlamGraph::EdgeSet::ALL_REAL);
+        const auto cluster_dist = graph_->graphDistancesFrom(
+            query_id, reloc_partition_hops_, SlamGraph::EdgeSet::ODOMETRY_ONLY);
+
+        // Candidate predicate: a geometrically-near, topologically-distant older
+        // node that standard loop closure has already attempted and failed. A node
+        // absent from near_all is more than reloc_topo_hops_ away (distant).
+        const auto& lc_attempts = graph_->loopClosureAttempts();
+        const auto lc_outer = lc_attempts.find(query_id);
+        int failed_distant = 0;
+        for (uint64_t cid : graph_->findLoopClosureCandidates(query_id, lc_search_radius_)) {
+            if (near_all.count(cid)) continue;  // topologically near -> already constrained
+            // findLoopClosureCandidates already excludes LC-edge-bound nodes, so a
+            // returned candidate present in lc_attempts_ is a failed (not closed) LC.
+            if (lc_outer == lc_attempts.end() || lc_outer->second.count(cid) == 0) {
+                continue;
+            }
+            ++failed_distant;
+        }
+        reloc_cands_count_.store(failed_distant, std::memory_order_relaxed);
+        if (failed_distant == 0) return Outcome::kNoCandidate;
+
+        // Reference set: all older nodes, minus the reloc_ref_buffer_nodes_ closest
+        // in sequence (id) order, so the query cannot self-match its own recent,
+        // drifted-together neighbors.
+        std::vector<uint64_t> older;
+        for (const auto& [id, node] : graph_->nodes()) {
+            if (id < query_id) older.push_back(id);
+        }
+        std::sort(older.begin(), older.end());
+        const size_t buf = static_cast<size_t>(reloc_ref_buffer_nodes_);
+        const size_t keep = older.size() > buf ? older.size() - buf : 0;
+        older.resize(keep);
+        if (older.empty()) return Outcome::kNoCandidate;
+
+        for (uint64_t rid : older) {
+            const MapNode& rn = graph_->getNode(rid);
+            if (!rn.leaf_map || !rn.gicp_map) continue;
+            MapNode copy;
+            copy.id       = rid;
+            copy.pose     = std::make_shared<Pose6d>(*rn.pose);  // deep copy (stable)
+            copy.leaf_map = rn.leaf_map;                          // alias keeps cloud alive
+            ref_nodes_bev.push_back(std::move(copy));
+            ref_nodes.push_back({rid, lidar_utils::poseToIsometry(*rn.pose),
+                                 rn.gicp_map, rn.coarse_gicp_map});
+            ref_ids.push_back(rid);
+            if (!near_all.count(rid)) distant_refs.insert(rid);  // topologically distant
+        }
+        if (ref_nodes.empty() || distant_refs.empty()) return Outcome::kNoCandidate;
+
+        // Re-attempt gate (pose-aware): skip when this exact reference set has
+        // already been tried for this query and none of it is new or has moved.
+        // Gated on ref_ids (the set actually recorded on failure) so the gate and
+        // the record stay consistent and a failed query cannot re-fire forever.
+        if (!graph_->bevAttemptAllowed(query_id, ref_ids,
+                                       reloc_attempt_trans_, reloc_attempt_rot_)) {
+            return Outcome::kGated;
+        }
+
+        query_leaf = q.leaf_map;  // alias; extracted below outside the lock
+
+        // Diverged cluster: the query plus its odometry-connected neighborhood
+        // (keys of cluster_dist), re-anchored together. Alias non-query members'
+        // leaf maps for corroboration (extraction happens after the lock).
+        for (const auto& [id, d] : cluster_dist) {
+            (void)d;
+            if (!graph_->hasNode(id)) continue;
+            const MapNode& node = graph_->getNode(id);
+            if (node.is_loaded || node.is_static) continue;
+            cluster_ids.push_back(id);
+            if (id == query_id || !node.leaf_map) continue;
+            cluster_snaps.push_back(
+                {id, lidar_utils::poseToIsometry(*node.pose), node.leaf_map, nullptr});
+        }
+        pose_gen = graph_->poseGeneration();
+    }
+
+    // Min-interval floor: throttle the heavy BEV pass before paying any extraction
+    // or rasterization cost. A throttled query is left unmarked so it is
+    // reconsidered once the interval elapses.
+    const double now_s = now().seconds();
+    if (now_s - last_recovery_attempt_s_ < reloc_min_interval_sec_) {
+        return Outcome::kThrottled;
+    }
+    last_recovery_attempt_s_ = now_s;
+
+    // The recovery pass runs single-threaded: it is a low-priority background task
+    // and its multi-threaded primitives (extraction, BEV rasterization, GICP) would
+    // otherwise spawn normal-priority worker pools that oversubscribe the CPU and
+    // starve the latency-critical odom worker.
+    const int kRecoveryThreads = 1;
+
+    // Extract point clouds outside graph_mutex_ (leaf maps are immutable after node
+    // creation and kept alive by the aliased shared_ptrs above).
+    query_cloud = lidar_utils::extractSourceCloud(*query_leaf, slam_map_knn_, kRecoveryThreads);
+    if (!query_cloud || query_cloud->empty()) return Outcome::kGated;
+    for (auto& cs : cluster_snaps) {
+        cs.cloud = lidar_utils::extractSourceCloud(*cs.leaf, slam_map_knn_, kRecoveryThreads);
+    }
+    cluster_snaps.erase(
+        std::remove_if(cluster_snaps.begin(), cluster_snaps.end(),
+            [](const ClusterSnap& c) { return !c.cloud || c.cloud->empty(); }),
+        cluster_snaps.end());
+
+    // ---- Heavy, unlocked: reference BEV + query BEV NCC + GICP top-M ----
+    std::vector<const MapNode*> ref_ptrs;
+    ref_ptrs.reserve(ref_nodes_bev.size());
+    for (const auto& n : ref_nodes_bev) ref_ptrs.push_back(&n);
+    const BevImage ref_bev = recoveryReferenceBev(ref_ptrs, pose_gen);
+    if (ref_bev.image.empty()) return Outcome::kGated;
+
+    reloc_attempt_count_.fetch_add(1, std::memory_order_relaxed);
+
+    cv::Mat query_bev = buildQueryBevImage(*query_cloud, bev_params_);
+    auto debug = matchBevTemplatesDebug(ref_bev, query_bev, bev_params_);
+    const auto& matches = debug.matches;
+    publishBevDebug(debug, now());
+
+    bool ncc_ambiguous = reloc_ncc_margin_ > 0.0 && matches.size() >= 2 &&
+                         (matches[0].score - matches[1].score) < reloc_ncc_margin_;
+
+    small_gicp::RegistrationSetting coarse_setting;
+    coarse_setting.type = small_gicp::RegistrationSetting::VGICP;
+    coarse_setting.max_correspondence_distance = lc_coarse_corr_dist_;
+    coarse_setting.max_iterations              = lc_coarse_max_iter_;
+    coarse_setting.num_threads                 = kRecoveryThreads;
+    small_gicp::RegistrationSetting fine_setting;
+    fine_setting.type = small_gicp::RegistrationSetting::VGICP;
+    fine_setting.max_correspondence_distance = gicp_max_correspondence_;
+    fine_setting.max_iterations              = gicp_max_iterations_;
+    fine_setting.num_threads                 = kRecoveryThreads;
+
+    // Nearest reference node (with a gicp_map) to a map-frame position.
+    auto nearest_ref = [&](double x, double y) -> const RefSnap* {
+        const RefSnap* best = nullptr;
+        double best_d = std::numeric_limits<double>::max();
+        for (const auto& r : ref_nodes) {
+            const double d = std::hypot(r.pose.translation().x() - x,
+                                        r.pose.translation().y() - y);
+            if (d < best_d) { best_d = d; best = &r; }
+        }
+        return best;
+    };
+
+    bool have_hyp = false;
+    uint64_t seed_ref_id = 0;
+    double best_inlier = -1.0;
+    Eigen::Isometry3d T_seed_verified = Eigen::Isometry3d::Identity();
+    Eigen::Isometry3d T_map_live_sub  = Eigen::Isometry3d::Identity();
+    Info6d seed_info = Info6d::Zero();
+    double seed_ncc = 0.0;
+
+    const size_t top_m = ncc_ambiguous ? 0 :
+        std::min<size_t>(static_cast<size_t>(init_top_m_gicp_), matches.size());
+    for (size_t i = 0; i < top_m; ++i) {
+        const auto& match = matches[i];
+        const RefSnap* ref = nearest_ref(static_cast<double>(match.x),
+                                         static_cast<double>(match.y));
+        if (!ref || !ref->gicp_map) continue;
+        if (!distant_refs.count(ref->id)) continue;  // must be a genuine revisit target
+
+        const double z_map = ref->pose.translation().z();
+        Eigen::Isometry3d T_map_live = Eigen::Isometry3d::Identity();
+        T_map_live.translation() = Eigen::Vector3d(
+            static_cast<double>(match.x), static_cast<double>(match.y), z_map);
+        T_map_live.linear() = Eigen::AngleAxisd(
+            static_cast<double>(match.theta), Eigen::Vector3d::UnitZ()).toRotationMatrix();
+        Eigen::Isometry3d T_init = ref->pose.inverse() * T_map_live;
+
+        Eigen::Isometry3d fine_init = T_init;
+        if (ref->coarse_gicp_map) {
+            auto coarse = lidar_utils::registerClouds(
+                *ref->coarse_gicp_map, *query_cloud, T_init, coarse_setting,
+                lc_coarse_min_inlier_percent_);
+            if (!coarse) continue;
+            fine_init = coarse->T_target_source;
+        }
+        auto fine = lidar_utils::registerClouds(
+            *ref->gicp_map, *query_cloud, fine_init, fine_setting,
+            static_cast<double>(init_min_inlier_percent_));
+        if (!fine) continue;
+
+        // Consistency gate vs the current graph-pose relative guess (item 2): a
+        // large heading correction means a wrong, rotated match in repetitive
+        // geometry.
+        const Eigen::Isometry3d init_guess = ref->pose.inverse() * T_live_query;
+        double rot_corr = 0.0, trans_corr = 0.0;
+        if (!loopClosureCorrectionOk(init_guess, fine->T_target_source, rot_corr, trans_corr)) {
+            continue;
+        }
+
+        if (fine->inlier_percent > best_inlier) {
+            best_inlier     = fine->inlier_percent;
+            seed_ref_id     = ref->id;
+            T_seed_verified = fine->T_target_source;
+            seed_info       = fine->information;
+            seed_ncc        = static_cast<double>(match.score);
+            T_map_live_sub  = ref->pose * T_seed_verified * T_live_query.inverse();
+            have_hyp        = true;
+        }
+    }
+
+    // Corroboration: count diverged-cluster nodes that also verify against the
+    // reference under the hypothesis (the seed/query counts as one supporter).
+    // Mirrors the FOUND supporters>=2 bar so a single confident-but-wrong match in
+    // repetitive geometry cannot relock the graph.
+    int supporters = 0;
+    if (have_hyp) {
+        supporters = 1;
+        for (const auto& cs : cluster_snaps) {
+            const Eigen::Isometry3d pred = T_map_live_sub * cs.pose;
+            const RefSnap* ref = nearest_ref(pred.translation().x(), pred.translation().y());
+            if (!ref || !ref->gicp_map) continue;
+            const Eigen::Isometry3d c_init = ref->pose.inverse() * pred;
+            Eigen::Isometry3d c_fine_init = c_init;
+            if (ref->coarse_gicp_map) {
+                auto coarse = lidar_utils::registerClouds(
+                    *ref->coarse_gicp_map, *cs.cloud, c_init, coarse_setting,
+                    lc_coarse_min_inlier_percent_);
+                if (!coarse) continue;
+                c_fine_init = coarse->T_target_source;
+            }
+            auto fine = lidar_utils::registerClouds(
+                *ref->gicp_map, *cs.cloud, c_fine_init, fine_setting,
+                static_cast<double>(init_min_inlier_percent_));
+            if (fine) ++supporters;
+        }
+    }
+
+    const bool accept = have_hyp && supporters >= reloc_min_supporters_;
+
+    // ---- Commit (accept) or record the failed attempt, under graph_mutex_ ----
+    bool committed = false;
+    {
+        std::lock_guard<std::mutex> lock(graph_mutex_);
+        if (!graph_->hasNode(query_id)) return Outcome::kAttempted;  // evicted mid-pass
+
+        if (accept && graph_->hasNode(seed_ref_id)) {
+            std::vector<uint64_t> valid_cluster;
+            for (uint64_t id : cluster_ids) {
+                if (graph_->hasNode(id)) valid_cluster.push_back(id);
+            }
+            graph_->transformNodes(valid_cluster, T_map_live_sub);
+            const Pose6d delta = lidar_utils::isometryToPose(T_seed_verified.inverse());
+            graph_->addLoopClosureEdge(query_id, seed_ref_id, delta, seed_info);
+            graph_->optimize(ceres_max_iterations_);
+            graph_->clearLoopClosureAttempts(valid_cluster);
+            graph_->clearBevAttempts(valid_cluster);
+            updateMapOdomTf();
+            reloc_success_count_.fetch_add(1, std::memory_order_relaxed);
+            committed = true;
+            HB_INFO(this,
+                    "Map re-lock SUCCESS: query {} -> ref {} (NCC {:.2f}, inliers {:.1f}%, "
+                    "supporters {}); re-anchored {} nodes by {:.2f} m / {:.1f} deg.",
+                    query_id, seed_ref_id, seed_ncc, best_inlier, supporters,
+                    valid_cluster.size(), T_map_live_sub.translation().head<2>().norm(),
+                    Eigen::AngleAxisd(T_map_live_sub.linear()).angle() * 180.0 / M_PI);
+        } else {
+            graph_->recordBevAttempt(query_id, ref_ids);
+            HB_INFO(this,
+                    "Map re-lock attempt for query {}: no accepted hypothesis "
+                    "(have_hyp {}, supporters {}/{}, ncc_ambiguous {}); reference marked.",
+                    query_id, have_hyp, supporters, reloc_min_supporters_, ncc_ambiguous);
+        }
+    }
+
+    if (committed) {
+        broadcastMapOdomTf(false);
+        broadcastMapOdomTf();
+        std::lock_guard<std::mutex> lock(graph_mutex_);
+        publishHeavy(now());
+    }
+    return Outcome::kAttempted;
 }
 
 // ---------------------------------------------------------------------------

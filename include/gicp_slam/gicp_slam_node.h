@@ -206,8 +206,38 @@ private:
     // Background initialization thread. Active when a loaded map is present and
     // init_state_ != FOUND. Builds the aggregate BEV map image at startup, then
     // dequeues live nodes, generates and scores hypotheses via BEV NCC + two-stage
-    // coarse+fine GICP, and dispatches results to the main thread.
+    // coarse+fine GICP, and dispatches results to the main thread. After the
+    // startup global-init phase completes (or immediately when no map was loaded)
+    // it runs the self-driven map re-lock recovery sweep until shutdown.
     void initThreadFunc();
+
+    // Self-driven map re-lock recovery sweep. Walks live nodes in sequence order,
+    // and for each one that failed standard loop closure to a geometrically-near
+    // but topologically-distant older subgraph, re-runs prior-free BEV global
+    // relocalization and re-anchors the diverged cluster. See
+    // LOAD_ROBUSTNESS_FOLLOWUPS.md item 4. Runs on the init thread post-init.
+    void runRecoverySweep();
+
+    // Outcome of one recovery iteration, used by the sweep to decide whether the
+    // query node can be marked clean (skipped) until the graph next changes.
+    //   kNoCandidate -- no divergence signal at this node
+    //   kGated       -- a candidate exists but this reference set was already tried
+    //                   (stable until the graph changes, which clears the clean set)
+    //   kThrottled   -- a candidate exists but the min-interval floor deferred it
+    //   kAttempted   -- a heavy BEV pass ran
+    // kNoCandidate and kGated mark the node clean; kThrottled/kAttempted do not.
+    enum class RecoveryOutcome { kNoCandidate, kGated, kThrottled, kAttempted };
+
+    // One recovery iteration for query node Q: evaluate the candidate predicate,
+    // and if warranted run the BEV recovery pass.
+    RecoveryOutcome recoveryStep(uint64_t query_id);
+
+    // Rebuild-or-reuse the cached reference BEV for the given trusted/older node
+    // set. Rebuilds from scratch when the membership or graph pose generation
+    // changed since the last build; otherwise returns the cache. Caller holds no
+    // lock (poses were snapshotted by the caller).
+    const BevImage& recoveryReferenceBev(
+        const std::vector<const MapNode*>& refs, uint64_t pose_gen);
 
     // Recompute T_map_odom_ from the latest optimized node. Must be called
     // with graph_mutex_ already held.
@@ -389,6 +419,22 @@ private:
     double init_accept_threshold_      = 2.0;   // support score (vote units) to attempt FOUND
     double init_gap_threshold_         = 1.0;   // min support-score gap best vs second (vote units)
 
+    // Map re-lock recovery (self-driven BEV sweep). See LOAD_ROBUSTNESS_FOLLOWUPS
+    // item 4. The sweep walks live nodes and, for each that failed standard loop
+    // closure to a geometrically-near but topologically-distant older subgraph,
+    // re-runs prior-free BEV relocalization to re-anchor the diverged cluster.
+    int    reloc_ref_buffer_nodes_ = 5;    // sequential buffer behind the query kept out
+                                           // of the reference template (no self-match)
+    int    reloc_topo_hops_        = 4;    // a candidate is a genuine revisit only if its
+                                           // ALL_REAL graph hop distance exceeds this
+    int    reloc_partition_hops_   = 3;    // diverged cluster radius (ODOMETRY_ONLY hops)
+    double reloc_min_interval_sec_ = 5.0;  // floor between heavy BEV passes [s, node clock]
+    double reloc_attempt_trans_    = 1.0;  // [m] reference move that re-permits a BEV attempt
+    double reloc_attempt_rot_      = 0.5;  // [rad] reference rotation that re-permits an attempt
+    int    reloc_min_supporters_   = 2;    // diverged-cluster nodes that must corroborate a
+                                           // hypothesis (incl. the query) to accept a re-anchor
+    double reloc_ncc_margin_       = 0.0;  // min NCC best-vs-second margin; 0 = disabled
+
     // -------------------------------------------------------------------------
     // State
     // -------------------------------------------------------------------------
@@ -569,8 +615,13 @@ private:
         int    anchor_reason = 0;    // why current anchor was built: 0 startup, 1 node, 2 failure
         size_t n_in         = 0;     // input points (base frame, pre-downsample)
         size_t n_ds         = 0;     // points after frame voxel downsample
-        double t_gicp_ms    = 0.0;   // GICP registration time
+        double t_gicp_ms    = 0.0;   // GICP registration time (wall)
+        double t_odom_cpu_ms = 0.0;  // worker thread-CPU time inside processLidarOdometry
+        double dr_wait_ms    = 0.0;  // worker wait to acquire dr_mutex_ this scan
         uint64_t lc_rejected = 0;    // cumulative loop closures blocked by consistency gate
+        int      reloc_cands   = 0;  // warranted map re-lock candidates at last sweep pass
+        uint64_t reloc_attempt = 0;  // cumulative BEV re-lock attempts
+        uint64_t reloc_success = 0;  // cumulative successful re-lock re-anchors
     } diag_;
 
     std::string   diag_csv_path_;          // CSV output path; empty = disabled
@@ -707,6 +758,41 @@ private:
     std::queue<std::pair<uint64_t, small_gicp::PointCloud::Ptr>> init_queue_;
     std::atomic<bool>       init_running_{false};
     std::thread             init_thread_;
+
+    // Set true by the destructor (under init_mutex_) to terminate the init thread.
+    // Distinct from init_running_, which only ends the pre-FOUND search phase: the
+    // thread now lives past FOUND to run the recovery sweep and exits only on this.
+    bool                    init_shutdown_ = false;
+
+    // -------------------------------------------------------------------------
+    // Map re-lock recovery sweep state (init-thread-private unless noted)
+    // -------------------------------------------------------------------------
+
+    // Cursor over live nodes in sequence order; the last query id considered.
+    uint64_t recovery_cursor_id_ = 0;
+
+    // Cached reference BEV (older trusted nodes). Rebuilt when membership or the
+    // graph pose generation changes; otherwise reused across queries in a sweep.
+    BevImage              recovery_ref_bev_;
+    uint64_t              recovery_ref_gen_ = std::numeric_limits<uint64_t>::max();
+    std::vector<uint64_t> recovery_ref_ids_;
+
+    // Node-clock time [s] of the last heavy BEV attempt, for the min-interval floor.
+    double                last_recovery_attempt_s_ = -1.0e9;
+
+    // Clean-node skip set: query nodes found to have no divergence signal, valid
+    // while the graph is unchanged. Lets the sweep idle once a full pass finds
+    // nothing rather than re-evaluating the predicate every tick. Invalidated when
+    // the graph pose generation or node count changes.
+    uint64_t              recovery_clean_gen_   = std::numeric_limits<uint64_t>::max();
+    size_t                recovery_clean_count_ = 0;
+    std::unordered_set<uint64_t> recovery_clean_ids_;
+
+    // Cumulative recovery counters, written by the init thread and sampled into
+    // the per-scan diag CSV by the odom worker.
+    std::atomic<int>      reloc_cands_count_{0};
+    std::atomic<uint64_t> reloc_attempt_count_{0};
+    std::atomic<uint64_t> reloc_success_count_{0};
 
     visualization_msgs::msg::MarkerArray node_colored_map_markers_;
 };
