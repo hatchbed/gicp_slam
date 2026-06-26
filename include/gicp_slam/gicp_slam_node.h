@@ -78,6 +78,16 @@ public:
 private:
     void onInit();
 
+    // Parameter declaration helpers, split out of onInit() by concern. Each
+    // declares one contiguous group of parameters on params_. All are called
+    // once at the top of onInit(), before any parameter value is read.
+    // declareGeneralParams() also resolves mode_3d_ from the 'mode' parameter.
+    void declareGeneralParams();
+    void declareOdometryParams();
+    void declareSlamParams();
+    void declareBevParams();
+    void declareRecoveryParams();
+
     // -------------------------------------------------------------------------
     // ROS callbacks
     // -------------------------------------------------------------------------
