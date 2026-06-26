@@ -121,6 +121,19 @@ RegistrationResult registerRaw(
     const Eigen::Isometry3d& init_T,
     const small_gicp::RegistrationSetting& setting);
 
+// Coarse-then-fine VGICP: if coarse_map is non-null, register at coarse_setting to
+// refine init_T, then register at fine_setting. Returns nullopt if either stage fails
+// its inlier gate. Caller handles locking, attempt recording, and edge creation.
+std::optional<RegistrationResult> registerCoarseToFine(
+    const small_gicp::GaussianVoxelMap* coarse_map,
+    const small_gicp::GaussianVoxelMap& fine_map,
+    const small_gicp::PointCloud& source,
+    const Eigen::Isometry3d& init_T,
+    const small_gicp::RegistrationSetting& coarse_setting,
+    const small_gicp::RegistrationSetting& fine_setting,
+    double coarse_min_inlier_percent,
+    double fine_min_inlier_percent);
+
 // Extract a 3x3 (x, y, yaw) information sub-matrix from a 6x6 GICP Hessian.
 Eigen::Matrix3d extractXYYawInfo(const Info6d& info6);
 

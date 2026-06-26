@@ -2274,27 +2274,11 @@ bool GicpSlamNode::runLoopClosureGicp(
 
     bool any_edge_added = false;
     for (const auto& snap : snaps) {
-        // Stage 1: coarse alignment to improve initial guess.
-        Eigen::Isometry3d fine_init_T = snap.init_T;
-        if (snap.coarse_gicp_map) {
-            profile_scope("lc_gicp_coarse");
-            auto coarse_result = lidar_utils::registerClouds(
-                *snap.coarse_gicp_map, source, snap.init_T, coarse_setting,
-                lc_coarse_min_inlier_percent_);
-            if (!coarse_result) {
-                std::lock_guard<std::mutex> lock(graph_mutex_);
-                if (graph_->hasNode(new_id) && graph_->hasNode(snap.id)) {
-                    graph_->recordLoopClosureAttempt(new_id, snap.id, snap.init_T);
-                }
-                continue;
-            }
-            fine_init_T = coarse_result->T_target_source;
-        }
-
-        // Stage 2: fine alignment using coarse result (or graph pose) as initial guess.
-        profile_scope("lc_gicp_fine");
-        auto result = lidar_utils::registerClouds(
-            *snap.gicp_map, source, fine_init_T, fine_setting, lc_min_inlier_percent_);
+        profile_scope("lc_gicp");
+        auto result = lidar_utils::registerCoarseToFine(
+            snap.coarse_gicp_map.get(), *snap.gicp_map, source, snap.init_T,
+            coarse_setting, fine_setting,
+            lc_coarse_min_inlier_percent_, lc_min_inlier_percent_);
 
         // Add the edge (or record the attempt) under the graph lock.
         // optimize() is batched by the caller to avoid serial locked Ceres calls.
@@ -2810,23 +2794,12 @@ void GicpSlamNode::runBevGicpHypotheses(uint64_t live_id,
             Eigen::Vector3d::UnitZ()).toRotationMatrix();
         Eigen::Isometry3d T_init = T_map_node.inverse() * T_map_live;
 
-        Eigen::Isometry3d fine_init_T = T_init;
-        if (coarse_map) {
-            auto coarse_result = lidar_utils::registerClouds(
-                *coarse_map, live_cloud, T_init, coarse_setting,
-                lc_coarse_min_inlier_percent_);
-            if (!coarse_result) {
-                HB_DEBUG(this, "  candidate {}: {} -> {} coarse GICP failed, skipping.",
-                         i, live_id, map_id);
-                continue;
-            }
-            fine_init_T = coarse_result->T_target_source;
-        }
-
-        auto fine_result = lidar_utils::registerClouds(
-            *fine_map, live_cloud, fine_init_T, fine_setting,
+        auto fine_result = lidar_utils::registerCoarseToFine(
+            coarse_map.get(), *fine_map, live_cloud, T_init,
+            coarse_setting, fine_setting,
+            lc_coarse_min_inlier_percent_,
             static_cast<double>(init_min_inlier_percent_));
-        HB_DEBUG(this, "  candidate {}: {} -> {} fine GICP: {}",
+        HB_DEBUG(this, "  candidate {}: {} -> {} GICP: {}",
                  i, live_id, map_id, fine_result ? "PASS" : "FAIL");
         if (!fine_result) continue;
 
@@ -3330,16 +3303,10 @@ GicpSlamNode::RecoveryGicpResult GicpSlamNode::runRecoveryGicp(
             static_cast<double>(match.theta), Eigen::Vector3d::UnitZ()).toRotationMatrix();
         Eigen::Isometry3d T_init = ref->pose.inverse() * T_map_live;
 
-        Eigen::Isometry3d fine_init = T_init;
-        if (ref->coarse_gicp_map) {
-            auto coarse = lidar_utils::registerClouds(
-                *ref->coarse_gicp_map, query_cloud, T_init, coarse_setting,
-                lc_coarse_min_inlier_percent_);
-            if (!coarse) continue;
-            fine_init = coarse->T_target_source;
-        }
-        auto fine = lidar_utils::registerClouds(
-            *ref->gicp_map, query_cloud, fine_init, fine_setting,
+        auto fine = lidar_utils::registerCoarseToFine(
+            ref->coarse_gicp_map.get(), *ref->gicp_map, query_cloud, T_init,
+            coarse_setting, fine_setting,
+            lc_coarse_min_inlier_percent_,
             static_cast<double>(init_min_inlier_percent_));
         if (!fine) continue;
 

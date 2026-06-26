@@ -215,6 +215,25 @@ RegistrationResult registerRaw(
     return out;
 }
 
+std::optional<RegistrationResult> registerCoarseToFine(
+    const small_gicp::GaussianVoxelMap* coarse_map,
+    const small_gicp::GaussianVoxelMap& fine_map,
+    const small_gicp::PointCloud& source,
+    const Eigen::Isometry3d& init_T,
+    const small_gicp::RegistrationSetting& coarse_setting,
+    const small_gicp::RegistrationSetting& fine_setting,
+    double coarse_min_inlier_percent,
+    double fine_min_inlier_percent) {
+    Eigen::Isometry3d fine_init = init_T;
+    if (coarse_map) {
+        auto coarse = registerClouds(*coarse_map, source, init_T, coarse_setting,
+                                     coarse_min_inlier_percent);
+        if (!coarse) return std::nullopt;
+        fine_init = coarse->T_target_source;
+    }
+    return registerClouds(fine_map, source, fine_init, fine_setting, fine_min_inlier_percent);
+}
+
 Eigen::Matrix3d extractXYYawInfo(const Info6d& info6) {
     constexpr int idx[3] = {kPoseIdxX, kPoseIdxY, kPoseIdxRZ};
     Eigen::Matrix3d out;
