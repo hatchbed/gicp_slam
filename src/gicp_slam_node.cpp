@@ -31,6 +31,7 @@
 #include <algorithm>
 #include <chrono>
 #include <cmath>
+#include <ctime>
 #include <iomanip>
 #include <limits>
 #include <pthread.h>
@@ -53,6 +54,16 @@
 #include <tf2_eigen/tf2_eigen.hpp>
 
 namespace gicp_slam {
+
+namespace {
+// CPU time consumed by the calling thread, in seconds. Compared against wall time
+// to tell whether the odom worker is computing or stalled (descheduled/blocked).
+inline double threadCpuSeconds() {
+    struct timespec ts;
+    clock_gettime(CLOCK_THREAD_CPUTIME_ID, &ts);
+    return static_cast<double>(ts.tv_sec) + static_cast<double>(ts.tv_nsec) * 1e-9;
+}
+}  // namespace
 
 GicpSlamNode::GicpSlamNode(const rclcpp::NodeOptions& options)
     : Node("gicp_slam", options)
@@ -797,21 +808,30 @@ void GicpSlamNode::reportPipelineHealthIfDue() {
     }
 
     const double duty     = 100.0 * (instr_busy_ns_ * 1e-9) / elapsed;
+    const double cpu_duty  = 100.0 * (instr_cpu_ns_ * 1e-9) / elapsed;
     const double scan_hz  = instr_scans_ / elapsed;
     const double twist_hz = twists / elapsed;
     const double lag_mean_ms =
         instr_scans_ ? 1000.0 * instr_lag_sum_ / static_cast<double>(instr_scans_) : 0.0;
 
+    // wall duty >> cpu duty means the worker was stalled (off-CPU). graph-wait and
+    // dr-wait attribute that stall to mutex blocking; whatever remains is preemption.
     HB_DEBUG(this,
-        "Pipeline health [{:.1f}s]: scans {} ({:.1f} Hz, {} dropped), odom duty {:.0f}%, "
-        "buffer lag mean {:.0f}ms max {:.0f}ms, lookup misses {}, twists {} ({:.1f} Hz, "
-        "max gap {:.0f}ms), odom failures {}, anchor resets {}",
-        elapsed, instr_scans_, scan_hz, scan_drops, duty, lag_mean_ms, 1000.0 * instr_lag_max_,
+        "Pipeline health [{:.1f}s]: scans {} ({:.1f} Hz, {} dropped), odom duty {:.0f}% "
+        "(cpu {:.0f}%), graph-wait {:.0f}ms, dr-wait {:.0f}ms, buffer lag mean {:.0f}ms "
+        "max {:.0f}ms, lookup misses {}, twists {} ({:.1f} Hz, max gap {:.0f}ms), "
+        "odom failures {}, anchor resets {}",
+        elapsed, instr_scans_, scan_hz, scan_drops, duty, cpu_duty,
+        instr_graph_wait_ns_ * 1e-6, instr_dr_wait_ns_ * 1e-6,
+        lag_mean_ms, 1000.0 * instr_lag_max_,
         instr_lookup_miss_, twists, twist_hz, 1000.0 * twist_gap_max,
         instr_odom_fail_, instr_anchor_reset_);
 
     instr_window_start_ = now;
     instr_busy_ns_      = 0.0;
+    instr_cpu_ns_       = 0.0;
+    instr_graph_wait_ns_ = 0.0;
+    instr_dr_wait_ns_   = 0.0;
     instr_scans_        = 0;
     instr_lag_sum_      = 0.0;
     instr_lag_max_      = 0.0;
@@ -874,11 +894,15 @@ void GicpSlamNode::odomThreadFunc() {
             }
         }
 
-        // Wall-clock processing time feeds the duty-cycle metric; then report.
+        // Wall-clock and thread-CPU processing time feed the duty-cycle metrics:
+        // wall >> cpu means the worker was stalled (descheduled or blocked) rather
+        // than computing; the lock-wait accumulators say how much was mutex blocking.
         const auto t0 = std::chrono::steady_clock::now();
+        const double cpu0 = threadCpuSeconds();
         processScan(msg);
         instr_busy_ns_ += std::chrono::duration<double, std::nano>(
             std::chrono::steady_clock::now() - t0).count();
+        instr_cpu_ns_ += (threadCpuSeconds() - cpu0) * 1e9;
         reportPipelineHealthIfDue();
     }
 }
@@ -972,11 +996,16 @@ void GicpSlamNode::processScan(
     // (odom_downsample, odom_preprocess, odom_gicp, odom_quality) appear as
     // sequential siblings in this profiler frame.
     const auto t_odom0 = std::chrono::steady_clock::now();
+    const double t_odom_cpu0 = threadCpuSeconds();
     // processLidarOdometry returns true only when 5 consecutive quality-gate
     // failures request a failure reset; the rebuild itself is handled below so it
     // can first decide whether to finalize the leaf into a seam node. The normal
     // distance-based node trigger is evaluated further down.
     const bool failure_reset_requested = processLidarOdometry(cloud_base, scan_stamp);
+    // Thread-CPU time of the (graph-lock-free) odom path. If t_odom_ms (wall) far
+    // exceeds this, the worker was stalled inside a lock-free section -> preemption
+    // (or the dr_mutex_ wait captured in diag_.dr_wait_ms).
+    diag_.t_odom_cpu_ms = (threadCpuSeconds() - t_odom_cpu0) * 1000.0;
 
     // Append one diagnostics row (no-op unless diag_csv_path is set). scan_dt and
     // drops are derived here where the input-side counters are accessible; the
@@ -1294,7 +1323,14 @@ bool GicpSlamNode::processLidarOdometry(
     Eigen::Isometry3d T_dr_at_scan;
     Info6d            sigma_dr_gate_snap;
     {
+        // Time the acquisition: a large wait here means onTwist (executor thread)
+        // was holding dr_mutex_ while descheduled -- mutex blocking, not preemption.
+        const auto dr_wt0 = std::chrono::steady_clock::now();
         std::lock_guard<std::mutex> dr_lock(dr_mutex_);
+        const double dr_wait_ns = std::chrono::duration<double, std::nano>(
+            std::chrono::steady_clock::now() - dr_wt0).count();
+        diag_.dr_wait_ms += dr_wait_ns * 1e-6;
+        instr_dr_wait_ns_ += dr_wait_ns;
         const auto T_dr_opt = pose_buffer_.lookup(stamp);
         if (T_dr_opt) {
             T_dr_at_scan = *T_dr_opt;

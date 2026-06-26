@@ -554,6 +554,9 @@ private:
     // the report reads/resets each under the corresponding lock.
     std::chrono::steady_clock::time_point instr_window_start_{};
     double instr_busy_ns_       = 0.0;  // wall-clock ns inside processScan this window
+    double instr_cpu_ns_        = 0.0;  // worker thread-CPU ns inside processScan this window
+    double instr_graph_wait_ns_ = 0.0;  // worker wait to acquire graph_mutex_ this window
+    double instr_dr_wait_ns_    = 0.0;  // worker wait to acquire dr_mutex_ this window
     size_t instr_scans_         = 0;    // scans processed this window
     double instr_lag_sum_       = 0.0;  // sum of scan-stamp - newest-twist lag [s]
     double instr_lag_max_       = 0.0;  // max lag this window [s]
