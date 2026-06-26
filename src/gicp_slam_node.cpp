@@ -662,103 +662,113 @@ void GicpSlamNode::onTwist(
         return;
     }
 
-    const auto& c = msg->twist.covariance;
-
     if (mode_3d_) {
-        const double vx = msg->twist.twist.linear.x;
-        const double vy = msg->twist.twist.linear.y;
-        const double vz = msg->twist.twist.linear.z;
-        const double wx = msg->twist.twist.angular.x;
-        const double wy = msg->twist.twist.angular.y;
-        const double wz = msg->twist.twist.angular.z;
-
-        // Full 6x6 twist covariance from the message (row-major [vx,vy,vz,wx,wy,wz]).
-        Info6d C_twist;
-        for (int r = 0; r < 6; ++r) {
-            for (int col = 0; col < 6; ++col) {
-                C_twist(r, col) = c[static_cast<size_t>(r * 6 + col)];
-            }
-        }
-
-        // Covariance propagation: sigma_out = J * C_in * J^T
-        //
-        // J is the Jacobian of the anchor-frame pose increment [dx,dy,dz,drx,dry,drz]
-        // with respect to the body-frame twist [vx,vy,vz,wx,wy,wz].
-        //
-        // Linear block: body-frame velocity is rotated into the anchor frame before
-        // integration (dp = R * v * dt), so uncertainty in v propagates through R.
-        //   J_lin = R * dt
-        //
-        // Angular block: body-frame angular velocity integrates directly as a
-        // rotation increment expressed in the anchor frame. The rotation matrix
-        // maps body-frame angular uncertainty into anchor-frame axes, exactly as it
-        // does for linear velocity.
-        //   J_ang = R * dt
-        Info6d J = Info6d::Zero();
-        J.block<3, 3>(0, 0) = T_anchor_dr_.linear() * dt;
-        J.block<3, 3>(3, 3) = T_anchor_dr_.linear() * dt;
-
-        const Info6d dr_increment = J * C_twist * J.transpose();
-        sigma_dr_      += dr_increment;
-        sigma_dr_gate_ += dr_increment;
-
-        // Integrate full 3D body-frame velocity
-        T_anchor_dr_.translation() +=
-            T_anchor_dr_.linear() * Eigen::Vector3d(vx * dt, vy * dt, vz * dt);
-        const Eigen::Vector3d rvec(wx * dt, wy * dt, wz * dt);
-        const double angle = rvec.norm();
-        if (angle > 1e-10) {
-            T_anchor_dr_.linear() =
-                T_anchor_dr_.linear() *
-                Eigen::AngleAxisd(angle, rvec / angle).toRotationMatrix();
-        }
+        integrateTwist3d(msg->twist.twist, msg->twist.covariance, dt);
     } else {
-        const double vx = msg->twist.twist.linear.x;
-        const double vy = msg->twist.twist.linear.y;
-        const double wz = msg->twist.twist.angular.z;
-
-        // Heading before this integration step (from the current rotation matrix)
-        const double cos_h = T_anchor_dr_.linear()(0, 0);
-        const double sin_h = T_anchor_dr_.linear()(1, 0);
-
-        // Covariance propagation: sigma_out = J * C_in * J^T
-        //
-        // J maps body-frame [vx, vy, wz] to anchor-frame [dx, dy, dtheta].
-        // The 2D rotation R_2D([cos_h, -sin_h; sin_h, cos_h]) rotates body-frame
-        // linear velocity into the anchor frame; wz maps directly to dtheta.
-        //
-        // Extract the 3x3 sub-covariance for [vx, vy, wz] from the 6x6 row-major
-        // array. Layout [vx,vy,vz,wx,wy,wz]: row/col indices 0,1,5 -> [vx,vy,wz].
-        Eigen::Matrix3d C_twist;
-        C_twist << c[0],  c[1],  c[5],
-                   c[6],  c[7],  c[11],
-                   c[30], c[31], c[35];
-
-        Eigen::Matrix3d J;
-        J << cos_h * dt, -sin_h * dt, 0.0,
-             sin_h * dt,  cos_h * dt, 0.0,
-             0.0,         0.0,        dt;
-
-        // Accumulate into the (x,y,rz) sub-block of sigma_dr_ and sigma_dr_gate_.
-        const Eigen::Matrix3d block = J * C_twist * J.transpose();
-        constexpr int idx[3] = {kPoseIdxX, kPoseIdxY, kPoseIdxRZ};
-        for (int i = 0; i < 3; ++i) {
-            for (int j = 0; j < 3; ++j) {
-                sigma_dr_(idx[i], idx[j])      += block(i, j);
-                sigma_dr_gate_(idx[i], idx[j]) += block(i, j);
-            }
-        }
-
-        // Integrate body-frame velocity into anchor-frame dead-reckoning pose
-        T_anchor_dr_.translation() +=
-            T_anchor_dr_.linear() * Eigen::Vector3d(vx * dt, vy * dt, 0.0);
-        T_anchor_dr_.linear() =
-            T_anchor_dr_.linear() *
-            Eigen::AngleAxisd(wz * dt, Eigen::Vector3d::UnitZ()).toRotationMatrix();
+        integrateTwist2d(msg->twist.twist, msg->twist.covariance, dt);
     }
 
     // Record the post-integration pose for deskewing lookups.
     pose_buffer_.push(rclcpp::Time(stamp), T_anchor_dr_);
+}
+
+void GicpSlamNode::integrateTwist3d(const geometry_msgs::msg::Twist& twist,
+                                    const std::array<double, 36>& covariance, double dt) {
+    const auto& c = covariance;
+    const double vx = twist.linear.x;
+    const double vy = twist.linear.y;
+    const double vz = twist.linear.z;
+    const double wx = twist.angular.x;
+    const double wy = twist.angular.y;
+    const double wz = twist.angular.z;
+
+    // Full 6x6 twist covariance from the message (row-major [vx,vy,vz,wx,wy,wz]).
+    Info6d C_twist;
+    for (int r = 0; r < 6; ++r) {
+        for (int col = 0; col < 6; ++col) {
+            C_twist(r, col) = c[static_cast<size_t>(r * 6 + col)];
+        }
+    }
+
+    // Covariance propagation: sigma_out = J * C_in * J^T
+    //
+    // J is the Jacobian of the anchor-frame pose increment [dx,dy,dz,drx,dry,drz]
+    // with respect to the body-frame twist [vx,vy,vz,wx,wy,wz].
+    //
+    // Linear block: body-frame velocity is rotated into the anchor frame before
+    // integration (dp = R * v * dt), so uncertainty in v propagates through R.
+    //   J_lin = R * dt
+    //
+    // Angular block: body-frame angular velocity integrates directly as a
+    // rotation increment expressed in the anchor frame. The rotation matrix
+    // maps body-frame angular uncertainty into anchor-frame axes, exactly as it
+    // does for linear velocity.
+    //   J_ang = R * dt
+    Info6d J = Info6d::Zero();
+    J.block<3, 3>(0, 0) = T_anchor_dr_.linear() * dt;
+    J.block<3, 3>(3, 3) = T_anchor_dr_.linear() * dt;
+
+    const Info6d dr_increment = J * C_twist * J.transpose();
+    sigma_dr_      += dr_increment;
+    sigma_dr_gate_ += dr_increment;
+
+    // Integrate full 3D body-frame velocity
+    T_anchor_dr_.translation() +=
+        T_anchor_dr_.linear() * Eigen::Vector3d(vx * dt, vy * dt, vz * dt);
+    const Eigen::Vector3d rvec(wx * dt, wy * dt, wz * dt);
+    const double angle = rvec.norm();
+    if (angle > 1e-10) {
+        T_anchor_dr_.linear() =
+            T_anchor_dr_.linear() *
+            Eigen::AngleAxisd(angle, rvec / angle).toRotationMatrix();
+    }
+}
+
+void GicpSlamNode::integrateTwist2d(const geometry_msgs::msg::Twist& twist,
+                                    const std::array<double, 36>& covariance, double dt) {
+    const auto& c = covariance;
+    const double vx = twist.linear.x;
+    const double vy = twist.linear.y;
+    const double wz = twist.angular.z;
+
+    // Heading before this integration step (from the current rotation matrix)
+    const double cos_h = T_anchor_dr_.linear()(0, 0);
+    const double sin_h = T_anchor_dr_.linear()(1, 0);
+
+    // Covariance propagation: sigma_out = J * C_in * J^T
+    //
+    // J maps body-frame [vx, vy, wz] to anchor-frame [dx, dy, dtheta].
+    // The 2D rotation R_2D([cos_h, -sin_h; sin_h, cos_h]) rotates body-frame
+    // linear velocity into the anchor frame; wz maps directly to dtheta.
+    //
+    // Extract the 3x3 sub-covariance for [vx, vy, wz] from the 6x6 row-major
+    // array. Layout [vx,vy,vz,wx,wy,wz]: row/col indices 0,1,5 -> [vx,vy,wz].
+    Eigen::Matrix3d C_twist;
+    C_twist << c[0],  c[1],  c[5],
+               c[6],  c[7],  c[11],
+               c[30], c[31], c[35];
+
+    Eigen::Matrix3d J;
+    J << cos_h * dt, -sin_h * dt, 0.0,
+         sin_h * dt,  cos_h * dt, 0.0,
+         0.0,         0.0,        dt;
+
+    // Accumulate into the (x,y,rz) sub-block of sigma_dr_ and sigma_dr_gate_.
+    const Eigen::Matrix3d block = J * C_twist * J.transpose();
+    constexpr int idx[3] = {kPoseIdxX, kPoseIdxY, kPoseIdxRZ};
+    for (int i = 0; i < 3; ++i) {
+        for (int j = 0; j < 3; ++j) {
+            sigma_dr_(idx[i], idx[j])      += block(i, j);
+            sigma_dr_gate_(idx[i], idx[j]) += block(i, j);
+        }
+    }
+
+    // Integrate body-frame velocity into anchor-frame dead-reckoning pose
+    T_anchor_dr_.translation() +=
+        T_anchor_dr_.linear() * Eigen::Vector3d(vx * dt, vy * dt, 0.0);
+    T_anchor_dr_.linear() =
+        T_anchor_dr_.linear() *
+        Eigen::AngleAxisd(wz * dt, Eigen::Vector3d::UnitZ()).toRotationMatrix();
 }
 
 // ---------------------------------------------------------------------------
@@ -1054,73 +1064,9 @@ void GicpSlamNode::processScan(
     diag_.t_odom_cpu_ms = (threadCpuSeconds() - t_odom_cpu0) * 1000.0;
 
     // Append one diagnostics row (no-op unless diag_csv_path is set). scan_dt and
-    // drops are derived here where the input-side counters are accessible; the
+    // drops are derived where the input-side counters are accessible; the
     // remaining fields were populated by processLidarOdometry into diag_.
-    if (diag_csv_.is_open()) {
-        const double t_odom_ms = std::chrono::duration<double, std::milli>(
-            std::chrono::steady_clock::now() - t_odom0).count();
-        const double now_s   = scan_stamp.seconds();
-        const double scan_dt = (diag_last_scan_stamp_ > 0.0)
-            ? 1000.0 * (now_s - diag_last_scan_stamp_) : 0.0;
-        diag_last_scan_stamp_ = now_s;
-        size_t drops_now;
-        {
-            std::lock_guard<std::mutex> odom_lock(odom_mutex_);
-            drops_now = scan_drops_total_;
-        }
-        const size_t drops = drops_now - diag_last_drops_;
-        diag_last_drops_ = drops_now;
-
-        // Cumulative count of loop closures blocked by the consistency gate (LC
-        // thread). A step between rows marks a blocked closure near that scan.
-        diag_.lc_rejected = lc_rejected_count_.load(std::memory_order_relaxed);
-
-        // Map re-lock recovery counters (init/recovery thread). reloc_cands is the
-        // warranted-candidate count at the last sweep pass; the attempt/success
-        // counts are cumulative -- a step marks a BEV recovery attempt / re-anchor.
-        diag_.reloc_cands   = reloc_cands_count_.load(std::memory_order_relaxed);
-        diag_.reloc_attempt = reloc_attempt_count_.load(std::memory_order_relaxed);
-        diag_.reloc_success = reloc_success_count_.load(std::memory_order_relaxed);
-
-        // Ground-truth drift: compare the (final) lidar-odom pose against the
-        // time-aligned truth pose. gt_align_ removes the constant offset between
-        // the two origins (captured on the first sample) so this is pure drift.
-        std::optional<Eigen::Isometry3d> gt_opt;
-        {
-            std::lock_guard<std::mutex> gt_lock(gt_mutex_);
-            gt_opt = gt_buffer_.lookup(scan_stamp);
-        }
-        if (gt_opt) {
-            if (!gt_aligned_) {
-                gt_align_   = last_lidar_odom_pose_ * gt_opt->inverse();
-                gt_aligned_ = true;
-            }
-            const Eigen::Isometry3d gt_in_odom = gt_align_ * (*gt_opt);
-            const Eigen::Isometry3d T_err = gt_in_odom.inverse() * last_lidar_odom_pose_;
-            diag_.gt_valid = true;
-            diag_.gt_dx    = T_err.translation().x();
-            diag_.gt_dy    = T_err.translation().y();
-            diag_.gt_dyaw  = std::atan2(T_err.linear()(1, 0), T_err.linear()(0, 0));
-            diag_.gt_dist  = T_err.translation().head<2>().norm();
-        }
-
-        // Map->odom correction (SLAM/localization layer) and init state. A healthy
-        // map->odom drifts slowly; a step here is the localization "fails badly"
-        // event, to be correlated with init-state / hypothesis changes.
-        {
-            std::lock_guard<std::mutex> tf_lock(tf_mutex_);
-            diag_.mo_x   = T_map_odom_.translation().x();
-            diag_.mo_y   = T_map_odom_.translation().y();
-            diag_.mo_yaw = std::atan2(T_map_odom_.linear()(1, 0), T_map_odom_.linear()(0, 0));
-            diag_.prov_x   = T_provisional_offset_.translation().x();
-            diag_.prov_y   = T_provisional_offset_.translation().y();
-            diag_.prov_yaw = std::atan2(T_provisional_offset_.linear()(1, 0),
-                                        T_provisional_offset_.linear()(0, 0));
-        }
-        diag_.init_state = static_cast<int>(init_state_.load());
-
-        writeDiagRow(scan_stamp, scan_dt, drops, t_odom_ms);
-    }
+    writeScanDiagnostics(scan_stamp, t_odom0);
 
     // Publish the registered lidar frame in odom frame if there are subscribers.
     // last_lidar_odom_pose_ is always current: GICP result on success, or
@@ -1250,6 +1196,77 @@ void GicpSlamNode::processScan(
     }
 }
 
+void GicpSlamNode::writeScanDiagnostics(const rclcpp::Time& scan_stamp,
+                                        std::chrono::steady_clock::time_point t_odom_start) {
+    if (!diag_csv_.is_open()) {
+        return;
+    }
+
+    const double t_odom_ms = std::chrono::duration<double, std::milli>(
+        std::chrono::steady_clock::now() - t_odom_start).count();
+    const double now_s   = scan_stamp.seconds();
+    const double scan_dt = (diag_last_scan_stamp_ > 0.0)
+        ? 1000.0 * (now_s - diag_last_scan_stamp_) : 0.0;
+    diag_last_scan_stamp_ = now_s;
+    size_t drops_now;
+    {
+        std::lock_guard<std::mutex> odom_lock(odom_mutex_);
+        drops_now = scan_drops_total_;
+    }
+    const size_t drops = drops_now - diag_last_drops_;
+    diag_last_drops_ = drops_now;
+
+    // Cumulative count of loop closures blocked by the consistency gate (LC
+    // thread). A step between rows marks a blocked closure near that scan.
+    diag_.lc_rejected = lc_rejected_count_.load(std::memory_order_relaxed);
+
+    // Map re-lock recovery counters (init/recovery thread). reloc_cands is the
+    // warranted-candidate count at the last sweep pass; the attempt/success
+    // counts are cumulative -- a step marks a BEV recovery attempt / re-anchor.
+    diag_.reloc_cands   = reloc_cands_count_.load(std::memory_order_relaxed);
+    diag_.reloc_attempt = reloc_attempt_count_.load(std::memory_order_relaxed);
+    diag_.reloc_success = reloc_success_count_.load(std::memory_order_relaxed);
+
+    // Ground-truth drift: compare the (final) lidar-odom pose against the
+    // time-aligned truth pose. gt_align_ removes the constant offset between
+    // the two origins (captured on the first sample) so this is pure drift.
+    std::optional<Eigen::Isometry3d> gt_opt;
+    {
+        std::lock_guard<std::mutex> gt_lock(gt_mutex_);
+        gt_opt = gt_buffer_.lookup(scan_stamp);
+    }
+    if (gt_opt) {
+        if (!gt_aligned_) {
+            gt_align_   = last_lidar_odom_pose_ * gt_opt->inverse();
+            gt_aligned_ = true;
+        }
+        const Eigen::Isometry3d gt_in_odom = gt_align_ * (*gt_opt);
+        const Eigen::Isometry3d T_err = gt_in_odom.inverse() * last_lidar_odom_pose_;
+        diag_.gt_valid = true;
+        diag_.gt_dx    = T_err.translation().x();
+        diag_.gt_dy    = T_err.translation().y();
+        diag_.gt_dyaw  = std::atan2(T_err.linear()(1, 0), T_err.linear()(0, 0));
+        diag_.gt_dist  = T_err.translation().head<2>().norm();
+    }
+
+    // Map->odom correction (SLAM/localization layer) and init state. A healthy
+    // map->odom drifts slowly; a step here is the localization "fails badly"
+    // event, to be correlated with init-state / hypothesis changes.
+    {
+        std::lock_guard<std::mutex> tf_lock(tf_mutex_);
+        diag_.mo_x   = T_map_odom_.translation().x();
+        diag_.mo_y   = T_map_odom_.translation().y();
+        diag_.mo_yaw = std::atan2(T_map_odom_.linear()(1, 0), T_map_odom_.linear()(0, 0));
+        diag_.prov_x   = T_provisional_offset_.translation().x();
+        diag_.prov_y   = T_provisional_offset_.translation().y();
+        diag_.prov_yaw = std::atan2(T_provisional_offset_.linear()(1, 0),
+                                    T_provisional_offset_.linear()(0, 0));
+    }
+    diag_.init_state = static_cast<int>(init_state_.load());
+
+    writeDiagRow(scan_stamp, scan_dt, drops, t_odom_ms);
+}
+
 // ---------------------------------------------------------------------------
 // Lidar odometry
 // ---------------------------------------------------------------------------
@@ -1359,55 +1376,11 @@ bool GicpSlamNode::processLidarOdometry(
     }
     diag_.n_ds = preprocessed->size();
 
-    // Look up the dead-reckoning pose at the scan capture time, and snapshot the
-    // gate covariance, under dr_mutex_ (pose_buffer_/T_anchor_dr_/sigma_dr_gate_ are
-    // written concurrently by onTwist). Distinguishes two miss cases:
-    //   - scan newer than buffer: twist not yet integrated; latest T_anchor_dr_ is closest.
-    //   - scan older than buffer: trigger scan aged out under worker load; use the oldest
-    //     surviving DR pose as a temporally closer proxy than the latest.
-    // The lock is released before GICP runs.
-    Eigen::Isometry3d T_dr_at_scan;
-    Info6d            sigma_dr_gate_snap;
-    {
-        // Time the acquisition: a large wait here means onTwist (executor thread)
-        // was holding dr_mutex_ while descheduled -- mutex blocking, not preemption.
-        const auto dr_wt0 = std::chrono::steady_clock::now();
-        std::lock_guard<std::mutex> dr_lock(dr_mutex_);
-        const double dr_wait_ns = std::chrono::duration<double, std::nano>(
-            std::chrono::steady_clock::now() - dr_wt0).count();
-        diag_.dr_wait_ms += dr_wait_ns * 1e-6;
-        instr_dr_wait_ns_ += dr_wait_ns;
-        const auto T_dr_opt = pose_buffer_.lookup(stamp);
-        if (T_dr_opt) {
-            T_dr_at_scan = *T_dr_opt;
-        } else {
-            ++instr_lookup_miss_;
-            diag_.lookup_miss = true;
-            const auto earliest = pose_buffer_.earliestStamp();
-            if (earliest && stamp < *earliest) {
-                HB_WARN_THROTTLE(this, get_clock(), 5000,
-                    "Scan stamp {:.3f}s aged out of pose buffer [{:.3f}, {:.3f}]s "
-                    "({} entries); using earliest DR pose as initial-guess proxy.",
-                    stamp.seconds(), earliest->seconds(),
-                    pose_buffer_.latestStamp().value_or(stamp).seconds(),
-                    pose_buffer_.size());
-                T_dr_at_scan = pose_buffer_.lookup(*earliest).value_or(T_anchor_dr_);
-            } else {
-                HB_WARN_THROTTLE(this, get_clock(), 5000,
-                    "Pose buffer does not cover scan stamp {:.3f}s; buffer [{:.3f}, {:.3f}]s "
-                    "({} entries); lidar odometry will use latest DR pose.",
-                    stamp.seconds(),
-                    pose_buffer_.earliestStamp().value_or(stamp).seconds(),
-                    pose_buffer_.latestStamp().value_or(stamp).seconds(),
-                    pose_buffer_.size());
-                T_dr_at_scan = T_anchor_dr_;
-            }
-        }
-        sigma_dr_gate_snap = sigma_dr_gate_;
-        if (const auto latest = pose_buffer_.latestStamp()) {
-            diag_.buf_lag_ms = 1000.0 * (stamp - *latest).seconds();
-        }
-    }
+    // Snapshot the DR pose at the scan stamp and the gate covariance together
+    // under dr_mutex_; the lock is released before GICP runs.
+    const DrAtScan dr_snap = snapshotDrAtScan(stamp);
+    const Eigen::Isometry3d T_dr_at_scan      = dr_snap.T_dr_at_scan;
+    const Info6d            sigma_dr_gate_snap = dr_snap.sigma_dr_gate;
 
     // Initial guess: last known pose (GICP result or DR estimate) + DR delta
     // since that pose. On the first call after an anchor reset, last_lidar_odom_pose_
@@ -1501,99 +1474,163 @@ bool GicpSlamNode::processLidarOdometry(
     diag_.passed = passed;
     last_scan_registered_ = passed;
     if (passed) {
-        consecutive_failures_      = 0;
-        diag_.consec_fail          = 0;
-        ++anchor_age_;  // one more successful registration against the current anchor
-
-        // Lidar odom pose in odom frame: T_odom_anchor * T_anchor_base_gicp
-        last_lidar_odom_pose_ = T_odom_anchor_ * gicp.T_target_source;
-        last_lidar_odom_pose_.linear() =
-            Eigen::Quaterniond(last_lidar_odom_pose_.linear()).normalized().toRotationMatrix();
-        if (!mode_3d_) {
-            // In 2D mode project to a pure-yaw pose so that rx/ry tilt from the 3D
-            // GICP does not accumulate into T_odom_anchor_ across anchor resets and
-            // cause leaf map frames to diverge from the zeroed node pose used by the
-            // pose graph and visualization.
-            last_lidar_odom_pose_ = lidar_utils::flatten2d(last_lidar_odom_pose_);
-        }
-
-        // Store covariance for the inter-node lidar odometry edge.
-        last_lidar_odom_cov_anchor_ = cov_anchor;
-        has_lidar_odom_cov_         = true;
-
-        // Reset the gate window so the next scan's innovation is measured from
-        // this successful registration, not from the anchor start. Subtract the
-        // snapshot (rather than zeroing) under dr_mutex_ so DR covariance that
-        // onTwist accumulated during the GICP computation is preserved.
-        {
-            std::lock_guard<std::mutex> dr_lock(dr_mutex_);
-            sigma_dr_gate_ -= sigma_dr_gate_snap;
-        }
-
-        // Rotate covariance from anchor frame to odom frame, then add noise floor.
-        // Cov_odom = J * cov_anchor * J^T + noise_floor,  J = diag(R, R), R = R_odom_anchor
-        const Eigen::Matrix3d R = T_odom_anchor_.linear();
-        Info6d J = Info6d::Zero();
-        J.block<3, 3>(0, 0) = R;
-        J.block<3, 3>(3, 3) = R;
-        Info6d cov_odom = J * cov_anchor * J.transpose();
-        cov_odom += cov_noise_floor_.asDiagonal();
-
-        nav_msgs::msg::Odometry odom_msg;
-        odom_msg.header.stamp    = stamp;
-        odom_msg.header.frame_id = odom_frame_;
-        odom_msg.child_frame_id  = base_frame_;
-        odom_msg.pose.pose       = tf2::toMsg(last_lidar_odom_pose_);
-        for (int r = 0; r < 6; r++) {
-            for (int c = 0; c < 6; c++) {
-                odom_msg.pose.covariance[static_cast<size_t>(r * 6 + c)] =
-                    cov_odom(r, c);
-            }
-        }
-        lidar_odom_pub_->publish(odom_msg);
-    } else {
-        consecutive_failures_++;
-        ++instr_odom_fail_;
-        diag_.consec_fail = consecutive_failures_;
-
-        // Best estimate: last known pose + DR delta since then (same as T_init)
-        last_lidar_odom_pose_ = T_odom_anchor_ * T_init;
-        last_lidar_odom_pose_.linear() =
-            Eigen::Quaterniond(last_lidar_odom_pose_.linear()).normalized().toRotationMatrix();
-        if (!mode_3d_) {
-            last_lidar_odom_pose_ = lidar_utils::flatten2d(last_lidar_odom_pose_);
-        }
-
-        // Phase 0 failure correlation: was the initial guess stale (buffer lag),
-        // and how far did GICP move from it? A large innovation with low buffer
-        // lag points to degenerate geometry; a large lag points to a stale guess.
-        const Eigen::Isometry3d innov = T_init.inverse() * gicp.T_target_source;
-        const double innov_t = innov.translation().norm();
-        const double innov_r = Eigen::AngleAxisd(innov.linear()).angle();
-        double buf_lag = 0.0;
-        {
-            std::lock_guard<std::mutex> dr_lock(dr_mutex_);
-            if (const auto latest = pose_buffer_.latestStamp()) {
-                buf_lag = (stamp - *latest).seconds();
-            }
-        }
-        HB_WARN_THROTTLE(this, get_clock(), 1000,
-                         "Lidar odom quality gate failed (failures: {} / {}, inlier %: {:.2f}, "
-                         "cond: {:.2f}, buffer lag: {:.0f}ms, innovation: {:.3f}m {:.3f}rad)",
-                         consecutive_failures_, max_consecutive_failures_, gicp.inlier_percent,
-                         gicp_condition, 1000.0 * buf_lag, innov_t, innov_r);
-
-        if (consecutive_failures_ >= max_consecutive_failures_) {
-            ++instr_anchor_reset_;  // Phase 0: drift-seam-inducing failure reset
-            diag_.anchor_reset = true;
-            HB_WARN(this, "Anchor reset after {} consecutive failures.", consecutive_failures_);
-            // The anchor rebuild is deferred to processScan, which first decides
-            // whether the accumulated (non-smeared) leaf is worth finalizing into a
-            // seam node before discarding it. Returning true signals that request.
-            return true;
-        }
+        updateOdomStateOnSuccess(gicp, cov_anchor, sigma_dr_gate_snap, stamp);
+    } else if (updateOdomStateOnFailure(gicp, T_init, stamp)) {
+        // Consecutive-failure limit hit: request an anchor failure-reset. The
+        // rebuild is deferred to processScan, which first decides whether the
+        // accumulated (non-smeared) leaf is worth finalizing into a seam node.
+        return true;
     }
 
+    return false;
+}
+
+GicpSlamNode::DrAtScan GicpSlamNode::snapshotDrAtScan(const rclcpp::Time& stamp) {
+    // Look up the dead-reckoning pose at the scan capture time, and snapshot the
+    // gate covariance, under dr_mutex_ (pose_buffer_/T_anchor_dr_/sigma_dr_gate_ are
+    // written concurrently by onTwist). Distinguishes two miss cases:
+    //   - scan newer than buffer: twist not yet integrated; latest T_anchor_dr_ is closest.
+    //   - scan older than buffer: trigger scan aged out under worker load; use the oldest
+    //     surviving DR pose as a temporally closer proxy than the latest.
+    DrAtScan out;
+
+    // Time the acquisition: a large wait here means onTwist (executor thread)
+    // was holding dr_mutex_ while descheduled -- mutex blocking, not preemption.
+    const auto dr_wt0 = std::chrono::steady_clock::now();
+    std::lock_guard<std::mutex> dr_lock(dr_mutex_);
+    const double dr_wait_ns = std::chrono::duration<double, std::nano>(
+        std::chrono::steady_clock::now() - dr_wt0).count();
+    diag_.dr_wait_ms += dr_wait_ns * 1e-6;
+    instr_dr_wait_ns_ += dr_wait_ns;
+    const auto T_dr_opt = pose_buffer_.lookup(stamp);
+    if (T_dr_opt) {
+        out.T_dr_at_scan = *T_dr_opt;
+    } else {
+        ++instr_lookup_miss_;
+        diag_.lookup_miss = true;
+        const auto earliest = pose_buffer_.earliestStamp();
+        if (earliest && stamp < *earliest) {
+            HB_WARN_THROTTLE(this, get_clock(), 5000,
+                "Scan stamp {:.3f}s aged out of pose buffer [{:.3f}, {:.3f}]s "
+                "({} entries); using earliest DR pose as initial-guess proxy.",
+                stamp.seconds(), earliest->seconds(),
+                pose_buffer_.latestStamp().value_or(stamp).seconds(),
+                pose_buffer_.size());
+            out.T_dr_at_scan = pose_buffer_.lookup(*earliest).value_or(T_anchor_dr_);
+        } else {
+            HB_WARN_THROTTLE(this, get_clock(), 5000,
+                "Pose buffer does not cover scan stamp {:.3f}s; buffer [{:.3f}, {:.3f}]s "
+                "({} entries); lidar odometry will use latest DR pose.",
+                stamp.seconds(),
+                pose_buffer_.earliestStamp().value_or(stamp).seconds(),
+                pose_buffer_.latestStamp().value_or(stamp).seconds(),
+                pose_buffer_.size());
+            out.T_dr_at_scan = T_anchor_dr_;
+        }
+    }
+    out.sigma_dr_gate = sigma_dr_gate_;
+    if (const auto latest = pose_buffer_.latestStamp()) {
+        diag_.buf_lag_ms = 1000.0 * (stamp - *latest).seconds();
+    }
+    return out;
+}
+
+void GicpSlamNode::updateOdomStateOnSuccess(const RegistrationResult& gicp,
+                                            const Info6d& cov_anchor,
+                                            const Info6d& sigma_dr_gate_snap,
+                                            const rclcpp::Time& stamp) {
+    consecutive_failures_      = 0;
+    diag_.consec_fail          = 0;
+    ++anchor_age_;  // one more successful registration against the current anchor
+
+    // Lidar odom pose in odom frame: T_odom_anchor * T_anchor_base_gicp
+    last_lidar_odom_pose_ = T_odom_anchor_ * gicp.T_target_source;
+    last_lidar_odom_pose_.linear() =
+        Eigen::Quaterniond(last_lidar_odom_pose_.linear()).normalized().toRotationMatrix();
+    if (!mode_3d_) {
+        // In 2D mode project to a pure-yaw pose so that rx/ry tilt from the 3D
+        // GICP does not accumulate into T_odom_anchor_ across anchor resets and
+        // cause leaf map frames to diverge from the zeroed node pose used by the
+        // pose graph and visualization.
+        last_lidar_odom_pose_ = lidar_utils::flatten2d(last_lidar_odom_pose_);
+    }
+
+    // Store covariance for the inter-node lidar odometry edge.
+    last_lidar_odom_cov_anchor_ = cov_anchor;
+    has_lidar_odom_cov_         = true;
+
+    // Reset the gate window so the next scan's innovation is measured from
+    // this successful registration, not from the anchor start. Subtract the
+    // snapshot (rather than zeroing) under dr_mutex_ so DR covariance that
+    // onTwist accumulated during the GICP computation is preserved.
+    {
+        std::lock_guard<std::mutex> dr_lock(dr_mutex_);
+        sigma_dr_gate_ -= sigma_dr_gate_snap;
+    }
+
+    // Rotate covariance from anchor frame to odom frame, then add noise floor.
+    // Cov_odom = J * cov_anchor * J^T + noise_floor,  J = diag(R, R), R = R_odom_anchor
+    const Eigen::Matrix3d R = T_odom_anchor_.linear();
+    Info6d J = Info6d::Zero();
+    J.block<3, 3>(0, 0) = R;
+    J.block<3, 3>(3, 3) = R;
+    Info6d cov_odom = J * cov_anchor * J.transpose();
+    cov_odom += cov_noise_floor_.asDiagonal();
+
+    nav_msgs::msg::Odometry odom_msg;
+    odom_msg.header.stamp    = stamp;
+    odom_msg.header.frame_id = odom_frame_;
+    odom_msg.child_frame_id  = base_frame_;
+    odom_msg.pose.pose       = tf2::toMsg(last_lidar_odom_pose_);
+    for (int r = 0; r < 6; r++) {
+        for (int c = 0; c < 6; c++) {
+            odom_msg.pose.covariance[static_cast<size_t>(r * 6 + c)] =
+                cov_odom(r, c);
+        }
+    }
+    lidar_odom_pub_->publish(odom_msg);
+}
+
+bool GicpSlamNode::updateOdomStateOnFailure(const RegistrationResult& gicp,
+                                            const Eigen::Isometry3d& T_init,
+                                            const rclcpp::Time& stamp) {
+    consecutive_failures_++;
+    ++instr_odom_fail_;
+    diag_.consec_fail = consecutive_failures_;
+
+    // Best estimate: last known pose + DR delta since then (same as T_init)
+    last_lidar_odom_pose_ = T_odom_anchor_ * T_init;
+    last_lidar_odom_pose_.linear() =
+        Eigen::Quaterniond(last_lidar_odom_pose_.linear()).normalized().toRotationMatrix();
+    if (!mode_3d_) {
+        last_lidar_odom_pose_ = lidar_utils::flatten2d(last_lidar_odom_pose_);
+    }
+
+    // Phase 0 failure correlation: was the initial guess stale (buffer lag),
+    // and how far did GICP move from it? A large innovation with low buffer
+    // lag points to degenerate geometry; a large lag points to a stale guess.
+    const Eigen::Isometry3d innov = T_init.inverse() * gicp.T_target_source;
+    const double innov_t = innov.translation().norm();
+    const double innov_r = Eigen::AngleAxisd(innov.linear()).angle();
+    double buf_lag = 0.0;
+    {
+        std::lock_guard<std::mutex> dr_lock(dr_mutex_);
+        if (const auto latest = pose_buffer_.latestStamp()) {
+            buf_lag = (stamp - *latest).seconds();
+        }
+    }
+    HB_WARN_THROTTLE(this, get_clock(), 1000,
+                     "Lidar odom quality gate failed (failures: {} / {}, inlier %: {:.2f}, "
+                     "cond: {:.2f}, buffer lag: {:.0f}ms, innovation: {:.3f}m {:.3f}rad)",
+                     consecutive_failures_, max_consecutive_failures_, gicp.inlier_percent,
+                     diag_.condition, 1000.0 * buf_lag, innov_t, innov_r);
+
+    if (consecutive_failures_ >= max_consecutive_failures_) {
+        ++instr_anchor_reset_;  // Phase 0: drift-seam-inducing failure reset
+        diag_.anchor_reset = true;
+        HB_WARN(this, "Anchor reset after {} consecutive failures.", consecutive_failures_);
+        return true;
+    }
     return false;
 }
 

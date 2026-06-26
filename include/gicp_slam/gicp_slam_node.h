@@ -28,6 +28,7 @@
 
 #pragma once
 
+#include <array>
 #include <atomic>
 #include <chrono>
 #include <condition_variable>
@@ -104,6 +105,14 @@ private:
     // Runs on the odom worker thread; was formerly the body of onPointCloud.
     void processScan(const sensor_msgs::msg::PointCloud2::ConstSharedPtr& msg);
 
+    // Populate the per-scan diagnostics that depend on post-odometry state (drift
+    // vs ground truth, map->odom correction, init state, recovery counters) and
+    // append one CSV row. No-op when the diagnostics CSV is closed. Called by
+    // processScan after processLidarOdometry; t_odom_start is the wall-clock start
+    // of the odom path, used for the per-scan timing column.
+    void writeScanDiagnostics(const rclcpp::Time& scan_stamp,
+                              std::chrono::steady_clock::time_point t_odom_start);
+
     // Set the calling (background) thread's scheduling: SCHED_BATCH + nice_level.
     // SCHED_BATCH avoids preempting the odom worker / executor on wakeup; nice
     // sets a fair-share weight below the worker's, so the thread makes steady
@@ -115,6 +124,15 @@ private:
     // A helper node is expected to fuse wheel odometry and IMU upstream.
     void onTwist(
         const geometry_msgs::msg::TwistWithCovarianceStamped::ConstSharedPtr& msg);
+
+    // Integrate one body-frame twist sample into the dead-reckoning pose
+    // (T_anchor_dr_) and accumulate its covariance into sigma_dr_ / sigma_dr_gate_.
+    // The caller (onTwist) holds dr_mutex_ and has already validated dt > 0. Split
+    // by SLAM mode because the covariance Jacobian and pose integration differ.
+    void integrateTwist3d(const geometry_msgs::msg::Twist& twist,
+                          const std::array<double, 36>& covariance, double dt);
+    void integrateTwist2d(const geometry_msgs::msg::Twist& twist,
+                          const std::array<double, 36>& covariance, double dt);
 
     // Ground-truth odometry (e.g. Gazebo OdometryPublisher /sim/odom), buffered
     // for time-aligned lookup. Used only for diagnostics: comparing the lidar
@@ -162,6 +180,35 @@ private:
     OdomGateResult evaluateOdomGate(const RegistrationResult& gicp,
                                     const Eigen::Isometry3d& T_init,
                                     const Info6d& sigma_dr_gate) const;
+
+    // Dead-reckoning pose at a scan's capture time plus the gate covariance
+    // accumulated since the last successful registration, snapshotted together
+    // under dr_mutex_ so they are mutually consistent.
+    struct DrAtScan {
+        Eigen::Isometry3d T_dr_at_scan  = Eigen::Isometry3d::Identity();
+        Info6d            sigma_dr_gate = Info6d::Zero();
+    };
+
+    // Look up the DR pose at the scan stamp and snapshot sigma_dr_gate_ under
+    // dr_mutex_, handling the two pose-buffer miss cases (scan newer than buffer /
+    // scan aged out). Updates the dr-wait, lookup-miss, and buffer-lag diagnostics.
+    // The lock is released before the caller runs GICP.
+    DrAtScan snapshotDrAtScan(const rclcpp::Time& stamp);
+
+    // Apply a passing GICP registration: advance the anchor age, update the lidar
+    // odom pose and its covariance, reset the Mahalanobis gate window, and publish
+    // the odometry message. Worker-thread state only; takes no graph lock.
+    void updateOdomStateOnSuccess(const RegistrationResult& gicp,
+                                  const Info6d& cov_anchor,
+                                  const Info6d& sigma_dr_gate_snap,
+                                  const rclcpp::Time& stamp);
+
+    // Apply a failed GICP registration: fall back to the DR-propagated pose and
+    // count the failure. Returns true when the consecutive-failure limit is reached
+    // and the caller should request an anchor failure-reset.
+    bool updateOdomStateOnFailure(const RegistrationResult& gicp,
+                                  const Eigen::Isometry3d& T_init,
+                                  const rclcpp::Time& stamp);
 
     // Build odom anchor GaussianVoxelMap(s) directly from a raw point cloud frame.
     // T_place positions the frame within the anchor frame; pass the current
