@@ -24,6 +24,7 @@ find_package(visualization_msgs REQUIRED)
 
 add_library(${PROJECT_NAME} SHARED
   src/bev_image.cpp
+  src/bev_relocalizer.cpp
   src/diagnostics.cpp
   src/gicp_slam_node.cpp
   src/lidar_odometry.cpp
@@ -111,6 +112,7 @@ if(BUILD_TESTING)
       test_pose_conversions
       test_ceres_factors
       test_bev_coords
+      test_bev_relocalizer
       test_serialization
       test_register_coarse_to_fine
       test_lidar_odometry)

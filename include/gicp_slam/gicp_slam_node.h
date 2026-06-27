@@ -65,6 +65,7 @@
 #include <visualization_msgs/msg/marker_array.hpp>
 
 #include <gicp_slam/bev_image.h>
+#include <gicp_slam/bev_relocalizer.h>
 #include <gicp_slam/diagnostics.h>
 #include <gicp_slam/lidar_odometry.h>
 #include <gicp_slam/parameters.h>
@@ -215,17 +216,50 @@ private:
     // it runs the self-driven map re-lock recovery sweep until shutdown.
     void initThreadFunc();
 
-    // Run coarse+fine GICP on the top-M BEV candidates for live_id, merging
-    // passing results into hypotheses_. Reads GICP/BEV settings from members.
-    // Does NOT hold graph_mutex_; takes it briefly per candidate for graph lookups.
+    // Run BEV-NCC + coarse+fine GICP on the top-M candidates for live_id via
+    // bev_reloc_, merging passing results into hypotheses_. Caller holds no lock;
+    // ref_nodes must be pre-snapshotted by the caller under graph_mutex_.
     void runBevGicpHypotheses(uint64_t live_id, const small_gicp::PointCloud& live_cloud,
-        const std::vector<BevMatchResult>& matches, const Eigen::Isometry3d& T_live_node);
+        const BevImage& ref_bev, const Eigen::Isometry3d& T_live_node,
+        const std::vector<BevRelocalizer::RefNode>& ref_nodes);
 
     // Re-score all hypotheses against all current live nodes, updating
-    // aggregate_score, supporters, and contradictors on each. Takes graph_mutex_
-    // briefly per node for pose lookups.
-    void rescoreHypotheses(const std::vector<uint64_t>& live_ids,
-        const std::unordered_map<uint64_t, small_gicp::PointCloud::Ptr>& cloud_cache);
+    // aggregate_score, supporters, and contradictors on each. Caller holds no lock;
+    // live_poses and ref_nodes must be pre-snapshotted by the caller under graph_mutex_.
+    void rescoreHypotheses(
+        const std::vector<uint64_t>& live_ids,
+        const std::unordered_map<uint64_t, Eigen::Isometry3d>& live_poses,
+        const std::unordered_map<uint64_t, small_gicp::PointCloud::Ptr>& cloud_cache,
+        const std::vector<BevRelocalizer::RefNode>& ref_nodes);
+
+    // Persistent PARTIAL-transition logging state, carried across loop iterations
+    // in initThreadFunc to detect anchor changes and throttle repeated messages.
+    struct PartialLogState {
+        bool              announced      = false;
+        uint64_t          last_seed_live = 0;
+        uint64_t          last_seed_map  = 0;
+        Eigen::Isometry3d last_T         = Eigen::Isometry3d::Identity();
+    };
+
+    // Return value of applyFoundTransition().
+    struct FoundResult {
+        bool applied = false;            // true if FOUND state was entered
+        std::vector<uint64_t> requeue;   // live node ids to re-queue for LC
+    };
+
+    // Attempt the FOUND state transition for the best-scoring hypothesis.
+    // Acquires graph_mutex_ internally. result.applied is true iff all gates
+    // passed and the transition was executed. num_live_ids is used only for
+    // diagnostic logging.
+    FoundResult applyFoundTransition(
+        const InitHypothesis& best, float score_best, float gap, size_t num_live_ids);
+
+    // Attempt the PARTIAL state transition for the best-scoring hypothesis.
+    // Acquires graph_mutex_ internally. Returns true if the speculative anchor
+    // changed position (caller should trigger a map cloud republish). No-op if
+    // score_best is below cfg_.init.partial_threshold_.
+    bool applyPartialTransition(
+        const InitHypothesis& best, float score_best, float gap, PartialLogState& state);
 
     // Self-driven map re-lock recovery sweep. Walks live nodes in sequence order,
     // and for each one that failed standard loop closure to a geometrically-near
@@ -247,14 +281,6 @@ private:
     // One recovery iteration for query node Q: evaluate the candidate predicate,
     // and if warranted run the BEV recovery pass.
     RecoveryOutcome recoveryStep(uint64_t query_id);
-
-    // Reference node snapshot for recovery GICP (pointer-stable after graph lock released).
-    struct RecoveryRefSnap {
-        uint64_t id = 0;
-        Eigen::Isometry3d pose;
-        small_gicp::GaussianVoxelMap::Ptr gicp_map;
-        small_gicp::GaussianVoxelMap::Ptr coarse_gicp_map;
-    };
 
     // Cluster member snapshot for corroboration in the recovery sweep.
     struct RecoveryClusterSnap {
@@ -279,25 +305,18 @@ private:
     };
 
     // Run BEV-NCC + top-M GICP + cluster corroboration for the recovery sweep.
-    // Reads GICP/BEV settings from members. Caller holds no lock.
-    // Returns valid=false when the reference BEV could not be built (caller should
-    // return kGated). ref_nodes_bev are deep-copied MapNodes used for BEV building.
+    // Delegates candidate generation and corroboration to bev_reloc_. Caller holds
+    // no lock. Returns valid=false when the reference BEV could not be built (caller
+    // should return kGated). ref_nodes_bev are deep-copied MapNodes used for BEV.
     RecoveryGicpResult runRecoveryGicp(
         uint64_t query_id,
         const std::vector<MapNode>& ref_nodes_bev,
-        const std::vector<RecoveryRefSnap>& ref_nodes,
+        const std::vector<BevRelocalizer::RefNode>& ref_nodes,
         const std::vector<RecoveryClusterSnap>& cluster_snaps,
         const std::unordered_set<uint64_t>& distant_refs,
         const Eigen::Isometry3d& T_live_query,
         const small_gicp::PointCloud& query_cloud,
         uint64_t pose_gen);
-
-    // Rebuild-or-reuse the cached reference BEV for the given trusted/older node
-    // set. Rebuilds from scratch when the membership or graph pose generation
-    // changed since the last build; otherwise returns the cache. Caller holds no
-    // lock (poses were snapshotted by the caller).
-    const BevImage& recoveryReferenceBev(
-        const std::vector<const MapNode*>& refs, uint64_t pose_gen);
 
     // Recompute T_map_odom_ from the latest optimized node. Must be called
     // with graph_mutex_ already held.
@@ -328,8 +347,8 @@ private:
     void publishHeavy(const rclcpp::Time& stamp);
 
     // Publish the aggregate BEV map image (normalized to mono8) on bev_map_pub_.
-    // Called once from the init thread after aggregate_bev_ is built.
-    void publishBevMap(const rclcpp::Time& stamp);
+    // Called once from the init thread after the reference BEV is built.
+    void publishBevMap(const BevImage& bev, const rclcpp::Time& stamp);
 
     // Publish the NCC heatmap and candidate pose markers from a debug match result.
     // Called from the init thread after each matchBevTemplatesDebug call.
@@ -392,9 +411,6 @@ private:
     // consistent with graph contents are additionally made under graph_mutex_.
     std::atomic<InitState> init_state_{InitState::NONE};
 
-    // Aggregate BEV elevation image built from all loaded nodes at init-thread startup.
-    BevImage aggregate_bev_;
-
     std::optional<uint64_t> startup_provisional_id_;
 
     // Live candidate alignments accumulated by the init thread.
@@ -447,6 +463,13 @@ private:
     // its pose buffer from cfg_.odom.pose_buffer_max_age_). Declared after cfg_ and
     // diag_log_ so it is destroyed before the state it references.
     std::unique_ptr<LidarOdometry> odom_;
+
+    // BEV-NCC + GICP candidate generation engine (init and recovery). Passive:
+    // no graph access, no locks. Owns the BEV reference image cache used by
+    // both initThreadFunc (loaded-node aggregate) and runRecoverySweep
+    // (older live-node aggregate). Constructed in onInit() after params are
+    // declared. Declared after odom_ so it is destroyed before shared state.
+    std::unique_ptr<BevRelocalizer> bev_reloc_;
 
     // Ground-truth pose buffer (diagnostics only). Written by onGroundTruth on
     // the executor thread, read by the odom worker, so guarded by gt_mutex_.
@@ -544,12 +567,6 @@ private:
 
     // Cursor over live nodes in sequence order; the last query id considered.
     uint64_t recovery_cursor_id_ = 0;
-
-    // Cached reference BEV (older trusted nodes). Rebuilt when membership or the
-    // graph pose generation changes; otherwise reused across queries in a sweep.
-    BevImage              recovery_ref_bev_;
-    uint64_t              recovery_ref_gen_ = std::numeric_limits<uint64_t>::max();
-    std::vector<uint64_t> recovery_ref_ids_;
 
     // Node-clock time [s] of the last heavy BEV attempt, for the min-interval floor.
     double                last_recovery_attempt_s_ = -1.0e9;

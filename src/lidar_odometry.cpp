@@ -63,7 +63,7 @@ LidarOdometry::LidarOdometry(const GicpSlamParams& cfg, DiagnosticsLog& diag,
       diag_(diag),
       logger_(std::move(logger)),
       clock_(std::move(clock)),
-      pose_buffer_(cfg.odom.pose_buffer_max_age_)
+      pose_buffer_(cfg.odom.pose_buffer_max_age)
 {}
 
 void LidarOdometry::handleTwist(
@@ -99,7 +99,7 @@ void LidarOdometry::handleTwist(
         return;
     }
 
-    if (cfg_.general.mode_3d_) {
+    if (cfg_.general.mode_3d) {
         integrateTwist3d(msg.twist.twist, msg.twist.covariance, dt);
     } else {
         integrateTwist2d(msg.twist.twist, msg.twist.covariance, dt);
@@ -396,7 +396,7 @@ ScanOutcome LidarOdometry::processScan(
 
     profile_scope("deskew");
     sensor_msgs::msg::PointCloud2 cloud_base_msg;
-    if (cfg_.general.deskew_ && hatchbed_common::pointcloud::hasField<uint32_t>(msg, "t")) {
+    if (cfg_.general.deskew && hatchbed_common::pointcloud::hasField<uint32_t>(msg, "t")) {
         hatchbed_common::pointcloud::transformAndDeskewPointCloud(
             msg,
             Eigen::Vector3d(
@@ -406,7 +406,7 @@ ScanOutcome LidarOdometry::processScan(
             T_base_sensor,
             cloud_base_msg);
     } else {
-        if (cfg_.general.deskew_) {
+        if (cfg_.general.deskew) {
             HB_WARN_THROTTLE(logger_, clock_, 10000,
                 "Deskewing enabled but no uint32 't' field found in point cloud; "
                 "processing without deskewing.");
@@ -462,7 +462,7 @@ ScanOutcome LidarOdometry::processScan(
         hatchbed_common::pointcloud::transformPointCloud(
             cloud_base_msg, last_lidar_odom_pose_, cloud_odom);
         cloud_odom.header.stamp    = scan_stamp;
-        cloud_odom.header.frame_id = cfg_.general.odom_frame_;
+        cloud_odom.header.frame_id = cfg_.general.odom_frame;
         out.lidar_frame = std::move(cloud_odom);
     }
 
@@ -475,8 +475,8 @@ ScanOutcome LidarOdometry::processScan(
         const double leaf_travel = (reset_travel_ref_.inverse() * leaf_extent_pose_)
                                        .translation().head<2>().norm();
         const bool make_seam =
-            cfg_.general.node_min_travel_distance_ > 0.0 &&
-            leaf_travel >= cfg_.general.node_min_travel_distance_ &&
+            cfg_.general.node_min_travel_distance > 0.0 &&
+            leaf_travel >= cfg_.general.node_min_travel_distance &&
             current_leaf_map_ && !current_leaf_map_->flat_voxels.empty();
 
         if (make_seam) {
@@ -504,8 +504,8 @@ ScanOutcome LidarOdometry::processScan(
     const double frame_dist  = T_delta.translation().head<2>().norm();
     const double frame_angle = Eigen::AngleAxisd(T_delta.linear()).angle();
 
-    if (frame_dist < cfg_.general.frame_min_distance_ &&
-        frame_angle < cfg_.general.frame_min_angle_) {
+    if (frame_dist < cfg_.general.frame_min_distance &&
+        frame_angle < cfg_.general.frame_min_angle) {
         expirePoseBuffer(scan_stamp - rclcpp::Duration::from_seconds(1.0));
         return out;
     }
@@ -518,11 +518,11 @@ ScanOutcome LidarOdometry::processScan(
     // makes the seam-node min-travel test meaningful. leaf_extent_pose_ tracks the
     // odom pose of the last frame actually inserted. Pre-voxelize to limit same-frame
     // point density per cell, preserving per-cell capacity for multi-frame accumulation.
-    if (!cfg_.general.leaf_require_registration_ || last_scan_registered_) {
+    if (!cfg_.general.leaf_require_registration || last_scan_registered_) {
         profile_scope("slam_downsample");
-        auto slam_frame = (cfg_.odom.num_threads_ > 1)
-            ? small_gicp::voxelgrid_sampling_tbb(*cloud_base, cfg_.slam.frame_voxel_size_)
-            : small_gicp::voxelgrid_sampling(*cloud_base, cfg_.slam.frame_voxel_size_);
+        auto slam_frame = (cfg_.odom.num_threads > 1)
+            ? small_gicp::voxelgrid_sampling_tbb(*cloud_base, cfg_.slam.frame_voxel_size)
+            : small_gicp::voxelgrid_sampling(*cloud_base, cfg_.slam.frame_voxel_size);
 
         profile_scope("slam_insert");
         current_leaf_map_->insert(*slam_frame, T_odom_anchor_.inverse() * last_lidar_odom_pose_);
@@ -538,8 +538,8 @@ ScanOutcome LidarOdometry::processScan(
                                       .translation().head<2>().norm();
     const double dist_from_reset = (reset_travel_ref_.inverse() * last_lidar_odom_pose_)
                                        .translation().head<2>().norm();
-    if (dist_from_node >= cfg_.general.node_travel_distance_ &&
-        dist_from_reset >= cfg_.general.node_min_travel_distance_) {
+    if (dist_from_node >= cfg_.general.node_travel_distance &&
+        dist_from_reset >= cfg_.general.node_min_travel_distance) {
         trigger_reanchor = true;
     }
 
@@ -552,7 +552,7 @@ ScanOutcome LidarOdometry::processScan(
         const double rot_since_refresh = Eigen::AngleAxisd(
             anchor_refresh_pose_.linear().transpose() *
             last_lidar_odom_pose_.linear()).angle();
-        if (rot_since_refresh >= cfg_.general.node_travel_angle_) {
+        if (rot_since_refresh >= cfg_.general.node_travel_angle) {
             refreshAnchorInPlace(cloud_base);
         }
     }
@@ -601,14 +601,14 @@ LidarOdometry::OdomGateResult LidarOdometry::evaluateOdomGate(
     }
 
     // --- Gate 2: minimum inliers ---
-    if (gicp.inlier_percent < cfg_.slam.odom_min_inlier_percent_) {
+    if (gicp.inlier_percent < cfg_.slam.odom_min_inlier_percent) {
         out.passed = false;
         out.gate_failed = 2;
         return out;
     }
 
     // --- Gate 3: H condition number ---
-    if (out.condition > cfg_.slam.max_condition_number_) {
+    if (out.condition > cfg_.slam.max_condition_number) {
         out.passed = false;
         out.gate_failed = 3;
         return out;
@@ -629,7 +629,7 @@ LidarOdometry::OdomGateResult LidarOdometry::evaluateOdomGate(
         cov_anchor_with_floor += cfg_.cov_noise_floor_.asDiagonal();
 
         double D2;
-        if (cfg_.general.mode_3d_) {
+        if (cfg_.general.mode_3d) {
             const Info6d S = cov_anchor_with_floor + sigma_dr_gate;
             const Eigen::Map<const Eigen::Matrix<double, 6, 1>> d6(delta.data());
             D2 = d6.transpose() * S.ldlt().solve(d6);
@@ -666,15 +666,15 @@ bool LidarOdometry::processLidarOdometry(
     diag_.current.n_in = cloud_base->size();
 
     profile_scope("odom_downsample");
-    if (cfg_.odom.frame_voxel_size_ > 0.0) {
-        source_cloud = (cfg_.odom.num_threads_ > 1)
-            ? small_gicp::voxelgrid_sampling_tbb(*cloud_base, cfg_.odom.frame_voxel_size_)
-            : small_gicp::voxelgrid_sampling(*cloud_base, cfg_.odom.frame_voxel_size_);
+    if (cfg_.odom.frame_voxel_size > 0.0) {
+        source_cloud = (cfg_.odom.num_threads > 1)
+            ? small_gicp::voxelgrid_sampling_tbb(*cloud_base, cfg_.odom.frame_voxel_size)
+            : small_gicp::voxelgrid_sampling(*cloud_base, cfg_.odom.frame_voxel_size);
     }
 
     profile_scope("odom_preprocess");
     auto preprocessed = lidar_utils::preprocessCloud(
-        *source_cloud, cfg_.odom.frame_knn_, cfg_.odom.frame_cov_floor_, cfg_.odom.num_threads_);
+        *source_cloud, cfg_.odom.frame_knn, cfg_.odom.frame_cov_floor, cfg_.odom.num_threads);
     if (preprocessed->empty()) {
         return false;
     }
@@ -701,9 +701,9 @@ bool LidarOdometry::processLidarOdometry(
     profile_scope("odom_gicp");
     small_gicp::RegistrationSetting setting;
     setting.type = small_gicp::RegistrationSetting::VGICP;
-    setting.max_correspondence_distance = cfg_.odom.gicp_max_correspondence_;
-    setting.max_iterations = cfg_.odom.max_iter_;
-    setting.num_threads = cfg_.odom.num_threads_;
+    setting.max_correspondence_distance = cfg_.odom.gicp_max_correspondence;
+    setting.max_iterations = cfg_.odom.max_iter;
+    setting.num_threads = cfg_.odom.num_threads;
 
     const auto t_gicp0 = std::chrono::steady_clock::now();
     RegistrationResult gicp = lidar_utils::registerRaw(
@@ -718,12 +718,12 @@ bool LidarOdometry::processLidarOdometry(
     // retry with a coarse pass (larger cell map, wider correspondence distance) to
     // recover a better alignment, then refine against the normal anchor map from the
     // coarse result. Accept the refined result only if it passes the same gates.
-    if (!gate.passed && cfg_.odom.two_stage_fallback_ && anchor_coarse_gicp_map_) {
+    if (!gate.passed && cfg_.odom.two_stage_fallback && anchor_coarse_gicp_map_) {
         small_gicp::RegistrationSetting coarse_setting;
         coarse_setting.type = small_gicp::RegistrationSetting::VGICP;
-        coarse_setting.max_correspondence_distance = cfg_.odom.coarse_corr_dist_;
-        coarse_setting.max_iterations = cfg_.odom.coarse_max_iter_;
-        coarse_setting.num_threads = cfg_.odom.num_threads_;
+        coarse_setting.max_correspondence_distance = cfg_.odom.coarse_corr_dist;
+        coarse_setting.max_iterations = cfg_.odom.coarse_max_iter;
+        coarse_setting.num_threads = cfg_.odom.num_threads;
 
         const auto t_fb0 = std::chrono::steady_clock::now();
         const auto coarse = lidar_utils::registerRaw(
@@ -799,7 +799,7 @@ void LidarOdometry::updateOdomStateOnSuccess(const RegistrationResult& gicp,
     last_lidar_odom_pose_ = T_odom_anchor_ * gicp.T_target_source;
     last_lidar_odom_pose_.linear() =
         Eigen::Quaterniond(last_lidar_odom_pose_.linear()).normalized().toRotationMatrix();
-    if (!cfg_.general.mode_3d_) {
+    if (!cfg_.general.mode_3d) {
         // In 2D mode project to a pure-yaw pose so that rx/ry tilt from the 3D GICP
         // does not accumulate into T_odom_anchor_ across anchor resets and cause leaf
         // map frames to diverge from the zeroed node pose used by the pose graph.
@@ -827,8 +827,8 @@ void LidarOdometry::updateOdomStateOnSuccess(const RegistrationResult& gicp,
 
     nav_msgs::msg::Odometry odom_msg;
     odom_msg.header.stamp    = stamp;
-    odom_msg.header.frame_id = cfg_.general.odom_frame_;
-    odom_msg.child_frame_id  = cfg_.general.base_frame_;
+    odom_msg.header.frame_id = cfg_.general.odom_frame;
+    odom_msg.child_frame_id  = cfg_.general.base_frame;
     odom_msg.pose.pose       = tf2::toMsg(last_lidar_odom_pose_);
     for (int r = 0; r < 6; r++) {
         for (int c = 0; c < 6; c++) {
@@ -850,7 +850,7 @@ bool LidarOdometry::updateOdomStateOnFailure(const RegistrationResult& gicp,
     last_lidar_odom_pose_ = T_odom_anchor_ * T_init;
     last_lidar_odom_pose_.linear() =
         Eigen::Quaterniond(last_lidar_odom_pose_.linear()).normalized().toRotationMatrix();
-    if (!cfg_.general.mode_3d_) {
+    if (!cfg_.general.mode_3d) {
         last_lidar_odom_pose_ = lidar_utils::flatten2d(last_lidar_odom_pose_);
     }
 
@@ -867,11 +867,11 @@ bool LidarOdometry::updateOdomStateOnFailure(const RegistrationResult& gicp,
     HB_WARN_THROTTLE(logger_, clock_, 1000,
                      "Lidar odom quality gate failed (failures: {} / {}, inlier %: {:.2f}, "
                      "cond: {:.2f}, buffer lag: {:.0f}ms, innovation: {:.3f}m {:.3f}rad)",
-                     consecutive_failures_, cfg_.slam.max_consecutive_failures_,
+                     consecutive_failures_, cfg_.slam.max_consecutive_failures,
                      gicp.inlier_percent,
                      diag_.current.condition, 1000.0 * buf_lag, innov_t, innov_r);
 
-    if (consecutive_failures_ >= cfg_.slam.max_consecutive_failures_) {
+    if (consecutive_failures_ >= cfg_.slam.max_consecutive_failures) {
         ++diag_.anchor_reset;  // Phase 0: drift-seam-inducing failure reset
         diag_.current.anchor_reset = true;
         HB_WARN(logger_, "Anchor reset after {} consecutive failures.", consecutive_failures_);
@@ -884,9 +884,9 @@ void LidarOdometry::buildAnchorMap(const small_gicp::PointCloud& cloud_base,
                                    const Eigen::Isometry3d& T_place)
 {
     profile_scope("anchor_downsample");
-    auto downsampled = (cfg_.odom.num_threads_ > 1)
-        ? small_gicp::voxelgrid_sampling_tbb(cloud_base, cfg_.odom.anchor_voxel_size_)
-        : small_gicp::voxelgrid_sampling(cloud_base, cfg_.odom.anchor_voxel_size_);
+    auto downsampled = (cfg_.odom.num_threads > 1)
+        ? small_gicp::voxelgrid_sampling_tbb(cloud_base, cfg_.odom.anchor_voxel_size)
+        : small_gicp::voxelgrid_sampling(cloud_base, cfg_.odom.anchor_voxel_size);
 
     // Place the frame within the anchor frame (Identity at reset; the current
     // anchor-relative pose for an in-place refresh). Covariances are estimated after
@@ -899,16 +899,16 @@ void LidarOdometry::buildAnchorMap(const small_gicp::PointCloud& cloud_base,
 
     profile_scope("anchor_preprocess");
     auto preprocessed = lidar_utils::preprocessCloud(
-        *downsampled, cfg_.odom.anchor_knn_, 0.0, cfg_.odom.num_threads_);
+        *downsampled, cfg_.odom.anchor_knn, 0.0, cfg_.odom.num_threads);
 
     profile_scope("anchor_build_map");
-    anchor_gicp_map_ = lidar_utils::buildGicpMap(*preprocessed, cfg_.odom.anchor_cell_size_);
+    anchor_gicp_map_ = lidar_utils::buildGicpMap(*preprocessed, cfg_.odom.anchor_cell_size);
 
     // Coarse anchor map (larger cell) for the two-stage odom fallback. Built from the
     // same preprocessed cloud, so the only added cost is the voxelmap build.
-    if (cfg_.odom.two_stage_fallback_) {
+    if (cfg_.odom.two_stage_fallback) {
         anchor_coarse_gicp_map_ =
-            lidar_utils::buildGicpMap(*preprocessed, cfg_.odom.coarse_cell_size_);
+            lidar_utils::buildGicpMap(*preprocessed, cfg_.odom.coarse_cell_size);
     }
 
     HB_INFO(logger_, "Anchor map built.");
@@ -958,7 +958,7 @@ small_gicp::PointCloud::Ptr LidarOdometry::resetAnchor(
     has_lidar_odom_cov_         = false;
     last_lidar_odom_cov_anchor_ = Info6d::Zero();
     current_leaf_map_           = lidar_utils::makeVoxelMap(
-        cfg_.slam.map_voxel_size_, cfg_.slam.frame_voxel_size_ * cfg_.slam.frame_voxel_size_);
+        cfg_.slam.map_voxel_size, cfg_.slam.frame_voxel_size * cfg_.slam.frame_voxel_size);
     anchor_gicp_map_.reset();
     anchor_coarse_gicp_map_.reset();
     consecutive_failures_ = 0;
@@ -979,9 +979,9 @@ small_gicp::PointCloud::Ptr LidarOdometry::resetAnchor(
     small_gicp::PointCloud::Ptr slam_frame;
     {
         profile_scope("slam_seed");
-        slam_frame = (cfg_.odom.num_threads_ > 1)
-            ? small_gicp::voxelgrid_sampling_tbb(*cloud_base, cfg_.slam.frame_voxel_size_)
-            : small_gicp::voxelgrid_sampling(*cloud_base, cfg_.slam.frame_voxel_size_);
+        slam_frame = (cfg_.odom.num_threads > 1)
+            ? small_gicp::voxelgrid_sampling_tbb(*cloud_base, cfg_.slam.frame_voxel_size)
+            : small_gicp::voxelgrid_sampling(*cloud_base, cfg_.slam.frame_voxel_size);
         current_leaf_map_->insert(*slam_frame, Eigen::Isometry3d::Identity());
     }
 

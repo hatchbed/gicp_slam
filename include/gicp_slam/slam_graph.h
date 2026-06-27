@@ -113,6 +113,23 @@ public:
         const Pose6d& delta, const Info6d& information);
     void clearProvisionalEdges();
 
+    // Replace any existing provisional edge with a new one in a single call.
+    // Equivalent to clearProvisionalEdges() + addProvisionalEdge(), but expresses
+    // the intent that exactly one provisional edge should exist after the call.
+    void setProvisionalEdge(
+        uint64_t from, uint64_t to,
+        const Pose6d& delta, const Info6d& information);
+
+    // Commit the FOUND global-localization transition in a single atomic graph
+    // operation: snap all live nodes to the map frame, remove any provisional
+    // edge, add the real structural loop-closure edge, and (unless in
+    // localization-only mode) release the static lock on loaded nodes so the
+    // combined graph can be jointly optimized.
+    void anchorToMap(
+        const Eigen::Isometry3d& T_map_live,
+        uint64_t live_id, uint64_t map_id,
+        const Pose6d& delta, const Info6d& information);
+
     // -------------------------------------------------------------------------
     // Localization-only mode
     // -------------------------------------------------------------------------

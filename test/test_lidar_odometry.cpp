@@ -106,7 +106,7 @@ TEST_F(LidarOdometryTest, NotReadyUntilFirstTwist) {
 }
 
 TEST_F(LidarOdometryTest, Translation2d) {
-    cfg_.general.mode_3d_ = false;
+    cfg_.general.mode_3d = false;
     build();
     feedTwist(0.0, 0, 0, 0, 0, 0, 0);  // init at origin
     // Ten steps of forward motion at 1 m/s -> 1 m along +x, no heading change.
@@ -121,7 +121,7 @@ TEST_F(LidarOdometryTest, Translation2d) {
 }
 
 TEST_F(LidarOdometryTest, Rotation2d) {
-    cfg_.general.mode_3d_ = false;
+    cfg_.general.mode_3d = false;
     build();
     feedTwist(0.0, 0, 0, 0, 0, 0, 0);
     // Ten steps of 1 rad/s yaw -> 1 rad, no translation.
@@ -134,7 +134,7 @@ TEST_F(LidarOdometryTest, Rotation2d) {
 }
 
 TEST_F(LidarOdometryTest, CovarianceAccumulates2d) {
-    cfg_.general.mode_3d_ = false;
+    cfg_.general.mode_3d = false;
     build();
     feedTwist(0.0, 0, 0, 0, 0, 0, 0);
     // Five steps with variance on vx only, heading fixed at 0. Each step adds
@@ -152,7 +152,7 @@ TEST_F(LidarOdometryTest, CovarianceAccumulates2d) {
 }
 
 TEST_F(LidarOdometryTest, Translation3d) {
-    cfg_.general.mode_3d_ = true;
+    cfg_.general.mode_3d = true;
     build();
     feedTwist(0.0, 0, 0, 0, 0, 0, 0);
     // Forward + upward motion; no rotation, so it integrates straight.
@@ -166,7 +166,7 @@ TEST_F(LidarOdometryTest, Translation3d) {
 }
 
 TEST_F(LidarOdometryTest, CovarianceAccumulates3d) {
-    cfg_.general.mode_3d_ = true;
+    cfg_.general.mode_3d = true;
     build();
     feedTwist(0.0, 0, 0, 0, 0, 0, 0);
     // No rotation -> J = dt * I, so sigma_dr accumulates dt^2 * C each step. With
@@ -215,7 +215,7 @@ sensor_msgs::msg::PointCloud2 makeCornerCloud() {
 class LidarOdometryScanTest : public LidarOdometryTest {
 protected:
     void SetUp() override {
-        cfg_.odom.num_threads_ = 1;  // deterministic, serial preprocessing
+        cfg_.odom.num_threads = 1;  // deterministic, serial preprocessing
         build();
         feedTwist(0.0, 0, 0, 0, 0, 0, 0);  // establish DR frame
         cloud_ = makeCornerCloud();
@@ -262,7 +262,7 @@ TEST_F(LidarOdometryScanTest, SecondScanRegistersAndPublishes) {
     EXPECT_EQ(out.status, ScanOutcome::Status::kProcessed);
     ASSERT_TRUE(out.odom_msg.has_value());            // passed the quality gate
     ASSERT_TRUE(out.lidar_frame.has_value());          // want_frame was set
-    EXPECT_EQ(out.lidar_frame->header.frame_id, cfg_.general.odom_frame_);
+    EXPECT_EQ(out.lidar_frame->header.frame_id, cfg_.general.odom_frame);
     // Identical clouds, no motion -> recovered pose is ~identity.
     EXPECT_LT(out.last_lidar_odom_pose.translation().norm(), 0.1);
 }

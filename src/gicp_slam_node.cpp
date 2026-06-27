@@ -93,17 +93,31 @@ void GicpSlamNode::onInit() {
     // after the parameters are declared and before the twist subscription.
     odom_ = std::make_unique<LidarOdometry>(cfg_, diag_log_, get_logger(), get_clock());
 
+    {
+        BevRelocalizer::Config bev_cfg;
+        bev_cfg.bev                          = cfg_.init.bev;
+        bev_cfg.top_m_gicp                   = cfg_.init.top_m_gicp;
+        bev_cfg.lc_coarse_corr_dist          = cfg_.slam.lc_coarse_corr_dist;
+        bev_cfg.lc_coarse_max_iter           = cfg_.slam.lc_coarse_max_iter;
+        bev_cfg.lc_coarse_min_inlier_percent = cfg_.slam.lc_coarse_min_inlier_percent;
+        bev_cfg.gicp_max_correspondence      = cfg_.odom.gicp_max_correspondence;
+        bev_cfg.gicp_max_iterations          = cfg_.odom.gicp_max_iterations;
+        bev_cfg.min_inlier_percent           = cfg_.init.min_inlier_percent;
+        bev_cfg.lc_search_radius             = cfg_.slam.lc_search_radius;
+        bev_reloc_ = std::make_unique<BevRelocalizer>(bev_cfg, get_logger());
+    }
+
     // Ground-truth pose buffer (diagnostics only) keeps the same window size.
-    gt_buffer_   = hatchbed_common::transforms::PoseBuffer(cfg_.odom.pose_buffer_max_age_);
+    gt_buffer_   = hatchbed_common::transforms::PoseBuffer(cfg_.odom.pose_buffer_max_age);
 
     graph_ = std::make_shared<SlamGraph>(
-        cfg_.slam.map_voxel_size_, cfg_.slam.map_cell_size_, cfg_.general.mode_3d_);
-    HB_INFO(this, "GICP SLAM initialized in {} mode.", cfg_.general.mode_3d_ ? "3D" : "2D");
+        cfg_.slam.map_voxel_size, cfg_.slam.map_cell_size, cfg_.general.mode_3d);
+    HB_INFO(this, "GICP SLAM initialized in {} mode.", cfg_.general.mode_3d ? "3D" : "2D");
 
     // The odometry engine allocates its leaf accumulator on the first anchor reset.
 
     const auto tf_period_ms =
-        std::chrono::milliseconds(static_cast<int>(1000.0 / cfg_.slam.tf_publish_rate_));
+        std::chrono::milliseconds(static_cast<int>(1000.0 / cfg_.general.tf_publish_rate));
     tf_timer_ = create_wall_timer(
         tf_period_ms, [this]() { broadcastMapOdomTf(); });
 
@@ -114,18 +128,18 @@ void GicpSlamNode::onInit() {
     // its static nodes are available as loop closure targets immediately. The
     // robot's initial position within that map is resolved later via loop closure
     // against incoming scans;
-    auto loaded_graph = loadFromFile(cfg_.general.map_path_,
-                                     cfg_.slam.map_voxel_size_, cfg_.slam.map_cell_size_,
-                                     cfg_.slam.lc_coarse_cell_size_, cfg_.slam.map_knn_,
-                                     cfg_.odom.num_threads_);
+    auto loaded_graph = loadFromFile(cfg_.general.map_path,
+                                     cfg_.slam.map_voxel_size, cfg_.slam.map_cell_size,
+                                     cfg_.slam.lc_coarse_cell_size, cfg_.slam.map_knn,
+                                     cfg_.odom.num_threads);
     if (loaded_graph) {
         graph_ = loaded_graph;
-        HB_INFO(this, "Loaded prior map from {} ({} nodes).", cfg_.general.map_path_,
+        HB_INFO(this, "Loaded prior map from {} ({} nodes).", cfg_.general.map_path,
                 graph_->nodeCount());
         publish_heavy_pending_ = true;
     }
 
-    if (cfg_.general.localization_only_) {
+    if (cfg_.general.localization_only) {
         graph_->lockMap();
         graph_->setLocalizationOnly(true);
         HB_INFO(this, "Starting in localization-only mode ({} static nodes).",
@@ -176,7 +190,7 @@ void GicpSlamNode::onInit() {
 
     diag_log_.window_start = std::chrono::steady_clock::now();
 
-    diag_log_.openCsv(cfg_.odom.diag_csv_path_, get_logger());
+    diag_log_.openCsv(cfg_.general.diagnostic_path, get_logger());
 
     // Ground-truth subscription is only useful for the drift diagnostic, so it
     // is created only when the CSV is enabled. Remap "ground_truth" to the sim
@@ -529,13 +543,13 @@ void GicpSlamNode::writeNode(NodeCreateRequest& req) {
     // Build source cloud and GICP maps outside the lock (CPU-intensive).
     profile_scope("extract_source");
     auto source_cloud = lidar_utils::extractSourceCloud(
-        *req.leaf_map, cfg_.slam.map_knn_, cfg_.odom.num_threads_);
+        *req.leaf_map, cfg_.slam.map_knn, cfg_.odom.num_threads);
 
     profile_scope("build_gicp_map");
-    auto gicp_map = lidar_utils::buildGicpMap(*source_cloud, cfg_.slam.map_cell_size_);
+    auto gicp_map = lidar_utils::buildGicpMap(*source_cloud, cfg_.slam.map_cell_size);
 
     profile_scope("build_coarse_gicp_map");
-    auto coarse_gicp_map = lidar_utils::buildGicpMap(*source_cloud, cfg_.slam.lc_coarse_cell_size_);
+    auto coarse_gicp_map = lidar_utils::buildGicpMap(*source_cloud, cfg_.slam.lc_coarse_cell_size);
 
     uint64_t new_id;
     {
@@ -607,10 +621,10 @@ void GicpSlamNode::writeNode(NodeCreateRequest& req) {
             // evictions because no temp node is reachable from the loaded nodes.
             const bool strict = (init_state_ == InitState::SEARCHING ||
                                  init_state_ == InitState::PARTIAL);
-            graph_->trimTempNodes(cfg_.slam.max_temp_nodes_, strict);
+            graph_->trimTempNodes(cfg_.slam.max_temp_nodes, strict);
         }
 
-        graph_->optimize(cfg_.slam.ceres_max_iterations_);
+        graph_->optimize(cfg_.slam.ceres_max_iterations);
 
         updateMapOdomTf();
         publish_heavy_pending_ = true;
@@ -658,7 +672,7 @@ GicpSlamNode::OdomEdgeDiag GicpSlamNode::createOdomEdge(
     if (has_prev && has_prev_node_lidar_odom_) {
         const Eigen::Isometry3d edge_delta = prev_anchor_odom.inverse() * req.T_odom_anchor;
         Pose6d delta = lidar_utils::isometryToPose(edge_delta);
-        if (!cfg_.general.mode_3d_) {
+        if (!cfg_.general.mode_3d) {
             delta = lidar_utils::flatten2d(delta);
         }
 
@@ -666,7 +680,7 @@ GicpSlamNode::OdomEdgeDiag GicpSlamNode::createOdomEdge(
         cov += cfg_.cov_noise_floor_.asDiagonal();
 
         Info6d information;
-        if (cfg_.general.mode_3d_) {
+        if (cfg_.general.mode_3d) {
             information = (cov + 1e-6 * Info6d::Identity()).inverse();
         } else {
             const Eigen::Matrix3d cov_3 = lidar_utils::extractXYYawInfo(cov);
@@ -762,13 +776,13 @@ void GicpSlamNode::createStartupProvisionalNode(
     // Build an independent leaf map from the pre-voxelized seed frame so the
     // provisional node has no aliasing with the engine's live leaf accumulator.
     auto own_leaf_map = lidar_utils::makeVoxelMap(
-        cfg_.slam.map_voxel_size_, cfg_.slam.frame_voxel_size_ * cfg_.slam.frame_voxel_size_);
+        cfg_.slam.map_voxel_size, cfg_.slam.frame_voxel_size * cfg_.slam.frame_voxel_size);
     own_leaf_map->insert(*slam_frame, Eigen::Isometry3d::Identity());
 
-    auto source_cloud = lidar_utils::extractSourceCloud(*own_leaf_map, cfg_.slam.map_knn_,
-                                                           cfg_.odom.num_threads_);
-    auto gicp_map = lidar_utils::buildGicpMap(*source_cloud, cfg_.slam.map_cell_size_);
-    auto coarse_gicp_map = lidar_utils::buildGicpMap(*source_cloud, cfg_.slam.lc_coarse_cell_size_);
+    auto source_cloud = lidar_utils::extractSourceCloud(*own_leaf_map, cfg_.slam.map_knn,
+                                                           cfg_.odom.num_threads);
+    auto gicp_map = lidar_utils::buildGicpMap(*source_cloud, cfg_.slam.map_cell_size);
+    auto coarse_gicp_map = lidar_utils::buildGicpMap(*source_cloud, cfg_.slam.lc_coarse_cell_size);
 
     uint64_t new_id;
     {
@@ -786,10 +800,10 @@ void GicpSlamNode::createStartupProvisionalNode(
         startup_provisional_id_ = new_id;
 
         if (graph_->isLocalizationOnly()) {
-            graph_->trimTempNodes(cfg_.slam.max_temp_nodes_, /*strict=*/true);
+            graph_->trimTempNodes(cfg_.slam.max_temp_nodes, /*strict=*/true);
         }
 
-        graph_->optimize(cfg_.slam.ceres_max_iterations_);
+        graph_->optimize(cfg_.slam.ceres_max_iterations);
         updateMapOdomTf();
         publish_heavy_pending_ = true;
         publishGraphMarkers(now());
@@ -815,19 +829,19 @@ bool GicpSlamNode::loopClosureCorrectionOk(const Eigen::Isometry3d& init_guess,
     rot_corr   = Eigen::AngleAxisd(corr.rotation()).angle();
     trans_corr = corr.translation().head<2>().norm();
 
-    if (cfg_.slam.lc_max_heading_correction_ > 0.0 &&
-        rot_corr > cfg_.slam.lc_max_heading_correction_) {
+    if (cfg_.slam.lc_max_heading_correction > 0.0 &&
+        rot_corr > cfg_.slam.lc_max_heading_correction) {
         return false;
     }
-    if (cfg_.slam.lc_max_trans_correction_ > 0.0 &&
-        trans_corr > cfg_.slam.lc_max_trans_correction_) {
+    if (cfg_.slam.lc_max_trans_correction > 0.0 &&
+        trans_corr > cfg_.slam.lc_max_trans_correction) {
         return false;
     }
     return true;
 }
 
 void GicpSlamNode::lcThreadFunc() {
-    applyBackgroundScheduling("LC", cfg_.reloc.lc_thread_nice_);
+    applyBackgroundScheduling("LC", cfg_.reloc.lc_thread_nice);
     size_t lc_batch_count = 0;
 
     while (true) {
@@ -877,7 +891,7 @@ void GicpSlamNode::lcThreadFunc() {
                 lidar_utils::poseToIsometry(*graph_->getNode(new_id).pose);
 
             for (uint64_t cand_id :
-                 graph_->findLoopClosureCandidates(new_id, cfg_.slam.lc_search_radius_)) {
+                 graph_->findLoopClosureCandidates(new_id, cfg_.slam.lc_search_radius)) {
                 if (!graph_->hasNode(cand_id)) continue;
                 const MapNode& cand = graph_->getNode(cand_id);
                 if (!cand.gicp_map) continue;
@@ -887,8 +901,8 @@ void GicpSlamNode::lcThreadFunc() {
                 const Eigen::Isometry3d init_T = T_map_cand.inverse() * T_map_new;
 
                 if (graph_->wasAttempted(new_id, cand_id, init_T,
-                                         cfg_.slam.lc_attempt_trans_threshold_,
-                                         cfg_.slam.lc_attempt_rot_threshold_)) {
+                                         cfg_.slam.lc_attempt_trans_threshold,
+                                         cfg_.slam.lc_attempt_rot_threshold)) {
                     continue;
                 }
 
@@ -905,7 +919,7 @@ void GicpSlamNode::lcThreadFunc() {
         if (any_edge_added) {
             profile_scope("graph_optimize");
             std::lock_guard<std::mutex> lock(graph_mutex_);
-            graph_->optimize(cfg_.slam.ceres_max_iterations_);
+            graph_->optimize(cfg_.slam.ceres_max_iterations);
             updateMapOdomTf();
             publishGraphMarkers(now());
         }
@@ -937,15 +951,15 @@ bool GicpSlamNode::runLoopClosureGicp(
     // to the fine stage using the graph-pose initial guess.
     small_gicp::RegistrationSetting coarse_setting;
     coarse_setting.type = small_gicp::RegistrationSetting::VGICP;
-    coarse_setting.max_correspondence_distance = cfg_.slam.lc_coarse_corr_dist_;
-    coarse_setting.max_iterations              = cfg_.slam.lc_coarse_max_iter_;
-    coarse_setting.num_threads                 = cfg_.odom.num_threads_;
+    coarse_setting.max_correspondence_distance = cfg_.slam.lc_coarse_corr_dist;
+    coarse_setting.max_iterations              = cfg_.slam.lc_coarse_max_iter;
+    coarse_setting.num_threads                 = cfg_.odom.num_threads;
 
     small_gicp::RegistrationSetting fine_setting;
     fine_setting.type = small_gicp::RegistrationSetting::VGICP;
-    fine_setting.max_correspondence_distance = cfg_.odom.gicp_max_correspondence_;
-    fine_setting.max_iterations              = cfg_.odom.gicp_max_iterations_;
-    fine_setting.num_threads                 = cfg_.odom.num_threads_;
+    fine_setting.max_correspondence_distance = cfg_.odom.gicp_max_correspondence;
+    fine_setting.max_iterations              = cfg_.odom.gicp_max_iterations;
+    fine_setting.num_threads                 = cfg_.odom.num_threads;
 
     bool any_edge_added = false;
     for (const auto& snap : snaps) {
@@ -953,7 +967,7 @@ bool GicpSlamNode::runLoopClosureGicp(
         auto result = lidar_utils::registerCoarseToFine(
             snap.coarse_gicp_map.get(), *snap.gicp_map, source, snap.init_T,
             coarse_setting, fine_setting,
-            cfg_.slam.lc_coarse_min_inlier_percent_, cfg_.slam.lc_min_inlier_percent_);
+            cfg_.slam.lc_coarse_min_inlier_percent, cfg_.slam.lc_min_inlier_percent);
 
         // Add the edge (or record the attempt) under the graph lock.
         // optimize() is batched by the caller to avoid serial locked Ceres calls.
@@ -976,8 +990,8 @@ bool GicpSlamNode::runLoopClosureGicp(
                         "despite {:.1f}% inliers -- likely a wrong match in repetitive "
                         "geometry",
                         new_id, snap.id, rot_corr * 180.0 / M_PI, trans_corr,
-                        cfg_.slam.lc_max_heading_correction_ * 180.0 / M_PI,
-                        cfg_.slam.lc_max_trans_correction_,
+                        cfg_.slam.lc_max_heading_correction * 180.0 / M_PI,
+                        cfg_.slam.lc_max_trans_correction,
                         result->inlier_percent);
                 lc_rejected_count_.fetch_add(1, std::memory_order_relaxed);
                 graph_->recordLoopClosureAttempt(new_id, snap.id, snap.init_T);
@@ -990,7 +1004,7 @@ bool GicpSlamNode::runLoopClosureGicp(
             cov_lc += cfg_.cov_noise_floor_.asDiagonal();
 
             Info6d information;
-            if (cfg_.general.mode_3d_) {
+            if (cfg_.general.mode_3d) {
                 information = cov_lc.inverse();
             } else {
                 const Eigen::Matrix3d cov_3 = lidar_utils::extractXYYawInfo(cov_lc);
@@ -1009,23 +1023,23 @@ bool GicpSlamNode::runLoopClosureGicp(
 }
 
 void GicpSlamNode::initThreadFunc() {
-    applyBackgroundScheduling("init/recovery", cfg_.reloc.recovery_thread_nice_);
+    applyBackgroundScheduling("init/recovery", cfg_.reloc.recovery_thread_nice);
     HB_INFO(this, "Started initialization thread to register with existing map.");
 
-    // Build the aggregate BEV map image from all loaded nodes under graph lock.
+    // Build the aggregate BEV map image from all loaded nodes.
+    std::vector<const MapNode*> loaded_nodes_for_bev;
     {
         std::lock_guard<std::mutex> lock(graph_mutex_);
-        std::vector<const MapNode*> loaded_nodes;
         for (const auto& [id, node] : graph_->nodes()) {
             if (node.is_loaded && node.leaf_map) {
-                loaded_nodes.push_back(&node);
+                loaded_nodes_for_bev.push_back(&node);
             }
         }
-        aggregate_bev_ = buildAggregateBevImage(
-            loaded_nodes, cfg_.init.bev, cfg_.odom.num_threads_);
     }
+    const BevImage& init_ref_bev =
+        bev_reloc_->buildReferenceBev(loaded_nodes_for_bev, 0, cfg_.odom.num_threads);
 
-    if (aggregate_bev_.image.empty()) {
+    if (init_ref_bev.image.empty()) {
         // No loaded map (or no loaded clouds): there is nothing to globally
         // localize against, so skip the search phase and run the self-driven
         // map re-lock recovery sweep (which builds its own reference from older
@@ -1035,42 +1049,32 @@ void GicpSlamNode::initThreadFunc() {
         return;
     }
     HB_INFO(this, "Init thread: BEV map image built: {}x{} pixels at {:.3f}m/pixel.",
-            aggregate_bev_.image.cols, aggregate_bev_.image.rows, aggregate_bev_.resolution);
+            init_ref_bev.image.cols, init_ref_bev.image.rows, init_ref_bev.resolution);
 
-    publishBevMap(now());
+    publishBevMap(init_ref_bev, now());
 
     // Self-evaluation: test sub-step yaw offsets to characterize localization accuracy.
-    if (cfg_.init.bev_eval_enabled_) {
-        std::vector<const MapNode*> loaded_nodes;
-        {
-            std::lock_guard<std::mutex> lock(graph_mutex_);
-            for (const auto& [id, node] : graph_->nodes()) {
-                if (node.is_loaded && node.leaf_map) loaded_nodes.push_back(&node);
-            }
-        }
+    if (cfg_.init.bev_eval_enabled) {
         evaluateBevLocalization(
-            loaded_nodes, aggregate_bev_, cfg_.init.bev,
-            cfg_.init.top_m_gicp_, cfg_.odom.num_threads_);
+            loaded_nodes_for_bev, init_ref_bev, cfg_.init.bev,
+            cfg_.init.top_m_gicp, cfg_.odom.num_threads);
 
         BevGicpEvalSettings gicp_eval;
-        gicp_eval.coarse_corr_dist          = cfg_.slam.lc_coarse_corr_dist_;
-        gicp_eval.coarse_max_iter           = cfg_.slam.lc_coarse_max_iter_;
-        gicp_eval.coarse_min_inlier_percent = cfg_.slam.lc_coarse_min_inlier_percent_;
-        gicp_eval.fine_corr_dist            = cfg_.odom.gicp_max_correspondence_;
-        gicp_eval.fine_max_iter             = cfg_.odom.gicp_max_iterations_;
-        gicp_eval.fine_min_inlier_percent   = cfg_.init.min_inlier_percent_;
-        gicp_eval.source_knn                = cfg_.slam.map_knn_;
-        gicp_eval.max_m                     = std::max(cfg_.init.top_m_gicp_ + 3, 10);
+        gicp_eval.coarse_corr_dist          = cfg_.slam.lc_coarse_corr_dist;
+        gicp_eval.coarse_max_iter           = cfg_.slam.lc_coarse_max_iter;
+        gicp_eval.coarse_min_inlier_percent = cfg_.slam.lc_coarse_min_inlier_percent;
+        gicp_eval.fine_corr_dist            = cfg_.odom.gicp_max_correspondence;
+        gicp_eval.fine_max_iter             = cfg_.odom.gicp_max_iterations;
+        gicp_eval.fine_min_inlier_percent   = cfg_.init.min_inlier_percent;
+        gicp_eval.source_knn                = cfg_.slam.map_knn;
+        gicp_eval.max_m                     = std::max(cfg_.init.top_m_gicp + 3, 10);
         evaluateBevGicpTopM(
-            loaded_nodes, aggregate_bev_, cfg_.init.bev, gicp_eval, cfg_.odom.num_threads_);
+            loaded_nodes_for_bev, init_ref_bev, cfg_.init.bev,
+            gicp_eval, cfg_.odom.num_threads);
     }
 
-    // Most recently announced PARTIAL anchor, used to log the initial PARTIAL
-    // transition and subsequent anchor changes (new seed or moved transform).
-    bool              partial_announced     = false;
-    uint64_t          last_partial_seed_live = 0;
-    uint64_t          last_partial_seed_map  = 0;
-    Eigen::Isometry3d last_partial_T         = Eigen::Isometry3d::Identity();
+    // Persistent state for PARTIAL transition logging (carried across iterations).
+    PartialLogState partial_state;
 
     // Node-local source clouds, cached by node id and reused across hypotheses and
     // queue items. Leaf maps are static after node creation, so a node's extracted
@@ -1084,7 +1088,7 @@ void GicpSlamNode::initThreadFunc() {
         small_gicp::PointCloud::Ptr live_cloud;
         size_t   queue_depth_after_pop = 0;
 
-        // 1. Wait for a new live node
+        // 1. Wait for a new live node.
         {
             std::unique_lock<std::mutex> lock(init_mutex_);
             init_cv_.wait(lock, [this] {
@@ -1110,16 +1114,12 @@ void GicpSlamNode::initThreadFunc() {
                     queue_depth_after_pop, live_id);
         }
 
-        // 2. Build query BEV from the live node cloud and run multi-angle NCC.
-        cv::Mat query_bev = buildQueryBevImage(*live_cloud, cfg_.init.bev);
-        auto debug = matchBevTemplatesDebug(aggregate_bev_, query_bev, cfg_.init.bev);
-        const auto& matches = debug.matches;
-        HB_DEBUG(this, "Init thread: BEV NCC produced {} candidates for node {}.",
-                 matches.size(), live_id);
-        publishBevDebug(debug, now());
-
-        // 3. Snapshot current live node pose and IDs under graph lock.
-        std::vector<uint64_t> current_live_ids;
+        // 2. One graph lock per iteration: snapshot everything needed by the
+        // BEV/GICP and rescore steps so those functions run completely lock-free.
+        std::vector<uint64_t>                            current_live_ids;
+        std::unordered_map<uint64_t, Eigen::Isometry3d> live_poses;
+        std::vector<BevRelocalizer::RefNode>             ref_nodes;
+        std::unordered_map<uint64_t, VoxelMap::Ptr>     pending_leaves;
         Eigen::Isometry3d T_live_node;
         {
             std::lock_guard<std::mutex> lock(graph_mutex_);
@@ -1137,44 +1137,46 @@ void GicpSlamNode::initThreadFunc() {
 
             if (!graph_->hasNode(live_id)) continue;
             T_live_node = lidar_utils::poseToIsometry(*graph_->getNode(live_id).pose);
+
             for (const auto& [id, node] : graph_->nodes()) {
-                if (!node.is_loaded) current_live_ids.push_back(id);
+                if (node.is_loaded) {
+                    if (!node.gicp_map) continue;
+                    BevRelocalizer::RefNode r;
+                    r.id              = id;
+                    r.pose            = lidar_utils::poseToIsometry(*node.pose);
+                    r.gicp_map        = node.gicp_map;
+                    r.coarse_gicp_map = node.coarse_gicp_map;
+                    ref_nodes.push_back(std::move(r));
+                } else {
+                    current_live_ids.push_back(id);
+                    live_poses[id] = lidar_utils::poseToIsometry(*node.pose);
+                    if (!cloud_cache.count(id) && node.leaf_map) {
+                        pending_leaves[id] = node.leaf_map;  // alias; extracted below
+                    }
+                }
             }
         }
 
-        // 4. Attempt coarse + fine GICP on the top-M BEV candidates.
-        runBevGicpHypotheses(live_id, *live_cloud, matches, T_live_node);
+        // 3. BEV-NCC + top-M GICP candidates via engine; merge into hypotheses_.
+        runBevGicpHypotheses(live_id, *live_cloud, init_ref_bev, T_live_node, ref_nodes);
 
-        // Refresh the node-local cloud cache for the current live set: extract any
-        // missing node's cloud once (snapshot the leaf_map under the lock, extract
-        // outside it), and evict caches for nodes no longer live.
+        // 4. Refresh the node-local cloud cache: evict dead entries, then extract
+        // any missing clouds outside the lock (leaf maps are immutable after creation).
         const std::unordered_set<uint64_t> live_set(
             current_live_ids.begin(), current_live_ids.end());
         for (auto it = cloud_cache.begin(); it != cloud_cache.end();) {
-            if (live_set.count(it->first)) {
-                ++it;
-            } else {
-                it = cloud_cache.erase(it);
-            }
+            if (live_set.count(it->first)) ++it;
+            else it = cloud_cache.erase(it);
         }
-        for (uint64_t k_id : current_live_ids) {
-            if (cloud_cache.count(k_id)) {
-                continue;
-            }
-            VoxelMap::Ptr leaf;
-            {
-                std::lock_guard<std::mutex> lock(graph_mutex_);
-                if (!graph_->hasNode(k_id)) continue;
-                leaf = graph_->getNode(k_id).leaf_map;
-            }
-            if (!leaf) continue;
-            cloud_cache[k_id] = lidar_utils::extractSourceCloud(*leaf, 1, cfg_.odom.num_threads_);
+        for (auto& [k_id, leaf] : pending_leaves) {
+            cloud_cache[k_id] =
+                lidar_utils::extractSourceCloud(*leaf, 1, cfg_.odom.num_threads);
         }
 
-        // 7. Re-score all hypotheses using all live nodes
-        rescoreHypotheses(current_live_ids, cloud_cache);
+        // 5. Re-score all hypotheses using all live nodes.
+        rescoreHypotheses(current_live_ids, live_poses, cloud_cache, ref_nodes);
 
-        // 8. Select Best and Transition
+        // 6. Sort and attempt the best-scoring hypothesis transition.
         // Lexicographic ordering: aggregate score, then raw supporter count, then
         // seed GICP inlier percent. The tiebreakers keep the PARTIAL anchor and the
         // FOUND seed stable when two hypotheses score equally (e.g. genuine
@@ -1182,207 +1184,45 @@ void GicpSlamNode::initThreadFunc() {
         // between equally-scored placements on successive re-scores. Exact float
         // comparison preserves a valid strict-weak ordering for std::sort.
         std::sort(hypotheses_.begin(), hypotheses_.end(), [](const auto& a, const auto& b) {
-            if (a.aggregate_score != b.aggregate_score) {
-                return a.aggregate_score > b.aggregate_score;
-            }
-            if (a.supporters != b.supporters) {
-                return a.supporters > b.supporters;
-            }
+            if (a.aggregate_score != b.aggregate_score) return a.aggregate_score > b.aggregate_score;
+            if (a.supporters != b.supporters) return a.supporters > b.supporters;
             return a.seed_inlier_percent > b.seed_inlier_percent;
         });
 
         if (!hypotheses_.empty()) {
-            const auto& best_hyp = hypotheses_[0];
-            float score_best = best_hyp.aggregate_score;
-            float score_second = hypotheses_.size() > 1 ? hypotheses_[1].aggregate_score : 0.0f;
-            float gap = score_best - score_second;
+            const InitHypothesis& best_hyp   = hypotheses_[0];
+            const float score_best   = best_hyp.aggregate_score;
+            const float score_second =
+                hypotheses_.size() > 1 ? hypotheses_[1].aggregate_score : 0.0f;
+            const float gap = score_best - score_second;
 
-            // IDs of live nodes (excluding the seed) to re-queue for LC after
-            // the graph lock is released; populated only on FOUND transition.
-            std::vector<uint64_t> live_ids_to_requeue;
+            auto found = applyFoundTransition(
+                best_hyp, score_best, gap, current_live_ids.size());
 
-            // Set inside the locked scope on the FOUND transition; checked after
-            // the lock is released so init_state_ is not re-read unlocked.
-            bool found = false;
-
-            // Set inside the locked scope when a PARTIAL anchor is created or
-            // changes; triggers a prompt map cloud republish after the lock.
-            bool partial_anchor_changed = false;
-
-            {
-                std::lock_guard<std::mutex> lock(graph_mutex_);
-
-                // The seed nodes can be removed between the snapshot purge and
-                // this decision (e.g. createNewNode replacing the startup
-                // provisional node); a stale hypothesis must not create edges.
-                const bool seeds_exist = graph_->hasNode(best_hyp.seed_live_id) &&
-                                         graph_->hasNode(best_hyp.seed_map_id);
-
-                // FOUND requires the bridging loop closure to land on a true
-                // (full) live node. The startup provisional node contains only a
-                // single scan, so a hypothesis it seeds may anchor the speculative
-                // PARTIAL state but never FOUND; it is removed at the first true
-                // node creation, before any true-node hypothesis can exist.
-                const bool seed_is_true_node =
-                    seeds_exist &&
-                    (!startup_provisional_id_ ||
-                     best_hyp.seed_live_id != *startup_provisional_id_);
-
-                // FOUND requires corroboration beyond the seed's own verified
-                // match: at least one other live node must support the
-                // hypothesis. A single-node match can only reach PARTIAL.
-                const bool corroborated = best_hyp.supporters >= 2;
-                const bool meets_accept = score_best >= cfg_.init.accept_threshold_;
-                const bool meets_gap    = gap >= cfg_.init.gap_threshold_;
-
-                // Diagnostic: report exactly which FOUND precondition is unmet each
-                // cycle. This pinpoints whether the system is held in PARTIAL by lack
-                // of corroboration (supporters < 2), score, gap, or a provisional seed.
-                if (!(seed_is_true_node && corroborated && meets_accept && meets_gap)) {
-                    HB_INFO_THROTTLE(this, get_clock(), 3000,
-                        "FOUND blocked: best {}->{} score {:.2f} (supporters {}, "
-                        "contradictors {}) gap {:.2f}; gates true_node={} "
-                        "corroborated(>=2)={} accept(>={:.1f})={} gap(>={:.1f})={} "
-                        "[{} hypotheses, {} live nodes]",
-                        best_hyp.seed_live_id, best_hyp.seed_map_id, score_best,
-                        best_hyp.supporters, best_hyp.contradictors, gap,
-                        seed_is_true_node, corroborated, cfg_.init.accept_threshold_,
-                        meets_accept, cfg_.init.gap_threshold_, meets_gap,
-                        hypotheses_.size(), current_live_ids.size());
-                }
-
-                if (seed_is_true_node && corroborated && meets_accept && meets_gap) {
-                    // FOUND Transition
-                    found = true;
-                    init_state_ = InitState::FOUND;
-
-                    // 1. Rigidly snap the live graph to the global map frame
-                    graph_->transformLiveNodes(best_hyp.T_map_live_subgraph);
-
-                    // 2. Clear provisional logic entirely
-                    graph_->clearProvisionalEdges();
-                    {
-                        std::lock_guard<std::mutex> tf_lock(tf_mutex_);
-                        T_provisional_offset_ = Eigen::Isometry3d::Identity();
-                    }
-
-                    // 3. Add the REAL structural edge
-                    Pose6d delta = lidar_utils::isometryToPose(best_hyp.T_seed_verified.inverse());
-                    graph_->addLoopClosureEdge(best_hyp.seed_live_id, best_hyp.seed_map_id,
-                                               delta, best_hyp.seed_information);
-
-                    if (!graph_->isLocalizationOnly()) graph_->unlockLoadedNodes();
-
-                    // 4. Optimize then bracket the published data with two TF
-                    //    broadcasts: one at now() so RViz lookups for the current
-                    //    timestamp immediately see the anchored transform, and one
-                    //    at now() + 1.5*period so incoming sensor frames in the
-                    //    next tick window are also covered.
-                    graph_->optimize(cfg_.slam.ceres_max_iterations_);
-                    updateMapOdomTf();
-                    broadcastMapOdomTf(false);
-                    broadcastMapOdomTf();
-                    // Defer the heavy map-cloud publish to the LC thread (publishHeavy
-                    // is no longer callable under graph_mutex_); the re-queue below
-                    // wakes it. TF is already broadcast, which is the time-critical part.
-                    publish_heavy_pending_ = true;
-
-                    // 5. Collect non-seed live nodes to re-queue for loop closure.
-                    // Now that the live graph is snapped into map frame, all live
-                    // nodes may be within cfg_.slam.lc_search_radius_ of one or more map nodes.
-                    // The seed node already has its LC edge; exclude it to avoid
-                    // re-running GICP on a pair the graph already constrains.
-                    for (const auto& [id, node] : graph_->nodes()) {
-                        if (!node.is_loaded && id != best_hyp.seed_live_id) {
-                            live_ids_to_requeue.push_back(id);
-                        }
-                    }
-
-                    HB_INFO(this, "Global localization FOUND! Anchored live graph to map "
-                            "node {}. Re-queuing {} pre-FOUND live nodes for LC.",
-                            best_hyp.seed_map_id, live_ids_to_requeue.size());
-                    slam_anchored_pub_->publish(std_msgs::msg::Bool{}.set__data(true));
-                    init_running_ = false;
-                } else if (seeds_exist && score_best >= cfg_.init.partial_threshold_) {
-                    // PARTIAL Transition
-                    init_state_ = InitState::PARTIAL;
-
-                    // We keep the provisional edge strictly for visualization/debugging
-                    // in RViz, but Ceres will ignore it entirely.
-                    graph_->clearProvisionalEdges();
-                    Pose6d delta =
-                        lidar_utils::isometryToPose(best_hyp.T_seed_verified.inverse());
-                    graph_->addProvisionalEdge(best_hyp.seed_live_id, best_hyp.seed_map_id,
-                                               delta, best_hyp.seed_information);
-
-                    // Speculative TF Update: set T_provisional_offset_ and recompute
-                    // T_map_odom_ atomically so broadcastMapOdomTf() never sees a
-                    // T_map_odom_ computed from the stale offset.
-                    updateMapOdomTf(best_hyp.T_map_live_subgraph);
-
-                    // Log the initial PARTIAL transition and anchor changes at
-                    // full rate; throttle re-scores of an unchanged anchor.
-                    const double anchor_dt =
-                        (best_hyp.T_map_live_subgraph.translation() -
-                         last_partial_T.translation()).norm();
-                    const double anchor_dr = std::abs(Eigen::AngleAxisd(
-                        last_partial_T.linear().transpose() *
-                        best_hyp.T_map_live_subgraph.linear()).angle());
-                    const bool seed_changed =
-                        best_hyp.seed_live_id != last_partial_seed_live ||
-                        best_hyp.seed_map_id != last_partial_seed_map;
-                    const bool anchor_moved =
-                        anchor_dt > cfg_.init.merge_trans_threshold_ ||
-                        anchor_dr > cfg_.init.merge_rot_threshold_;
-
-                    if (!partial_announced) {
-                        HB_INFO(this, "Initialization PARTIAL: anchored to map node {} via "
-                                "live node {} (score {:.2f}, gap {:.2f}).",
-                                best_hyp.seed_map_id, best_hyp.seed_live_id, score_best, gap);
-                        partial_anchor_changed = true;
-                    } else if (seed_changed || anchor_moved) {
-                        HB_INFO(this, "PARTIAL anchor changed: map node {} -> {} (moved "
-                                "{:.2f} m, {:.3f} rad, score {:.2f}, gap {:.2f}).",
-                                last_partial_seed_map, best_hyp.seed_map_id,
-                                anchor_dt, anchor_dr, score_best, gap);
-                        partial_anchor_changed = true;
-                    } else {
-                        HB_INFO_THROTTLE(this, get_clock(), 5000,
-                                         "Initialization PARTIAL: best score {:.2f} (gap {:.2f})",
-                                         score_best, gap);
-                    }
-
-                    partial_announced      = true;
-                    last_partial_seed_live = best_hyp.seed_live_id;
-                    last_partial_seed_map  = best_hyp.seed_map_id;
-                    last_partial_T         = best_hyp.T_map_live_subgraph;
-                }
-            }  // graph_mutex_ released
-
-            // Re-queue pre-FOUND live nodes outside the graph lock so cloud
-            // extraction doesn't block the main thread.
-            if (found) {
-                for (uint64_t live_id : live_ids_to_requeue) {
+            if (found.applied) {
+                // Re-queue pre-FOUND live nodes outside the graph lock so cloud
+                // extraction doesn't block the main thread.
+                for (uint64_t id : found.requeue) {
                     VoxelMap::Ptr leaf_map;
                     {
                         std::lock_guard<std::mutex> g(graph_mutex_);
-                        if (!graph_->hasNode(live_id)) continue;
-                        leaf_map = graph_->getNode(live_id).leaf_map;
+                        if (!graph_->hasNode(id)) continue;
+                        leaf_map = graph_->getNode(id).leaf_map;
                     }
                     if (!leaf_map) continue;
                     auto cloud = lidar_utils::extractSourceCloud(
-                        *leaf_map, cfg_.slam.map_knn_, cfg_.odom.num_threads_);
+                        *leaf_map, cfg_.slam.map_knn, cfg_.odom.num_threads);
                     if (!cloud) continue;
                     {
                         std::lock_guard<std::mutex> g(lc_mutex_);
-                        lc_queue_.emplace(live_id, std::move(cloud));
+                        lc_queue_.emplace(id, std::move(cloud));
                     }
                     lc_cv_.notify_one();
                 }
                 break;  // global localization done; proceed to the recovery sweep
             }
 
-            if (partial_anchor_changed) {
+            if (applyPartialTransition(best_hyp, score_best, gap, partial_state)) {
                 // Republish the map cloud promptly so downstream consumers
                 // (e.g. costmap snapshot layers) re-mark in the corrected map
                 // frame instead of waiting for the publish timeout.
@@ -1415,75 +1255,30 @@ void GicpSlamNode::initThreadFunc() {
 
 void GicpSlamNode::runBevGicpHypotheses(uint64_t live_id,
     const small_gicp::PointCloud& live_cloud,
-    const std::vector<BevMatchResult>& matches,
-    const Eigen::Isometry3d& T_live_node) {
-    small_gicp::RegistrationSetting coarse_setting;
-    coarse_setting.type = small_gicp::RegistrationSetting::VGICP;
-    coarse_setting.max_correspondence_distance = cfg_.slam.lc_coarse_corr_dist_;
-    coarse_setting.max_iterations              = cfg_.slam.lc_coarse_max_iter_;
-    coarse_setting.num_threads                 = cfg_.odom.num_threads_;
-    small_gicp::RegistrationSetting fine_setting;
-    fine_setting.type = small_gicp::RegistrationSetting::VGICP;
-    fine_setting.max_correspondence_distance = cfg_.odom.gicp_max_correspondence_;
-    fine_setting.max_iterations              = cfg_.odom.gicp_max_iterations_;
-    fine_setting.num_threads                 = cfg_.odom.num_threads_;
+    const BevImage& ref_bev,
+    const Eigen::Isometry3d& T_live_node,
+    const std::vector<BevRelocalizer::RefNode>& ref_nodes) {
+    // BEV-NCC + top-M GICP via engine. No allowed_ref_ids filter for init
+    // (all loaded nodes are valid targets).
+    auto result = bev_reloc_->generateCandidates(
+        ref_bev, ref_nodes, {}, live_cloud, cfg_.odom.num_threads);
 
-    size_t top_m = std::min<size_t>(static_cast<size_t>(cfg_.init.top_m_gicp_), matches.size());
-    for (size_t i = 0; i < top_m; ++i) {
-        const auto& match = matches[i];
-        HB_DEBUG(this, "  BEV candidate {}: score={:.3f} x={:.2f} y={:.2f} "
-                       "theta={:.1f}deg",
-                 i, match.score, match.x, match.y,
-                 match.theta * 180.0f / static_cast<float>(M_PI));
+    HB_DEBUG(this, "  BEV NCC produced {} candidates, {} passed GICP for node {}.",
+             result.debug.matches.size(), result.candidates.size(), live_id);
+    publishBevDebug(result.debug, now());
 
-        uint64_t map_id = 0;
-        double nearest_dist = std::numeric_limits<double>::max();
-        Eigen::Isometry3d T_map_node;
-        small_gicp::GaussianVoxelMap::Ptr coarse_map;
-        small_gicp::GaussianVoxelMap::Ptr fine_map;
-        {
-            std::lock_guard<std::mutex> lock(graph_mutex_);
-            for (const auto& [id, node] : graph_->nodes()) {
-                if (!node.is_loaded) continue;
-                Eigen::Isometry3d T = lidar_utils::poseToIsometry(*node.pose);
-                double d = std::hypot(T.translation().x() - static_cast<double>(match.x),
-                                      T.translation().y() - static_cast<double>(match.y));
-                if (d < nearest_dist) {
-                    nearest_dist = d;
-                    map_id = id;
-                    T_map_node = T;
-                    coarse_map = node.coarse_gicp_map;
-                    fine_map   = node.gicp_map;
-                }
-            }
+    // Merge each passing candidate into hypotheses_.
+    for (const auto& c : result.candidates) {
+        // Recover the ref node pose to compute T_map_live_sub.
+        Eigen::Isometry3d T_ref;
+        bool found_ref = false;
+        for (const auto& r : ref_nodes) {
+            if (r.id == c.ref_id) { T_ref = r.pose; found_ref = true; break; }
         }
-        if (!fine_map) {
-            HB_DEBUG(this, "  candidate {}: map node {} has no gicp_map, skipping.",
-                     i, map_id);
-            continue;
-        }
+        if (!found_ref) continue;
 
-        double z_map = T_map_node.translation().z();
-        Eigen::Isometry3d T_map_live = Eigen::Isometry3d::Identity();
-        T_map_live.translation() = Eigen::Vector3d(
-            static_cast<double>(match.x), static_cast<double>(match.y), z_map);
-        T_map_live.linear() = Eigen::AngleAxisd(
-            static_cast<double>(match.theta),
-            Eigen::Vector3d::UnitZ()).toRotationMatrix();
-        Eigen::Isometry3d T_init = T_map_node.inverse() * T_map_live;
-
-        auto fine_result = lidar_utils::registerCoarseToFine(
-            coarse_map.get(), *fine_map, live_cloud, T_init,
-            coarse_setting, fine_setting,
-            cfg_.slam.lc_coarse_min_inlier_percent_,
-            static_cast<double>(cfg_.init.min_inlier_percent_));
-        HB_DEBUG(this, "  candidate {}: {} -> {} GICP: {}",
-                 i, live_id, map_id, fine_result ? "PASS" : "FAIL");
-        if (!fine_result) continue;
-
-        Eigen::Isometry3d T_seed_verified = fine_result->T_target_source;
-        Eigen::Isometry3d T_map_live_sub  =
-            T_map_node * T_seed_verified * T_live_node.inverse();
+        const Eigen::Isometry3d T_map_live_sub =
+            T_ref * c.T_ref_source * T_live_node.inverse();
 
         bool merged = false;
         for (auto& hyp : hypotheses_) {
@@ -1492,37 +1287,37 @@ void GicpSlamNode::runBevGicpHypotheses(uint64_t live_id,
             double r_diff = Eigen::AngleAxisd(
                 hyp.T_map_live_subgraph.linear().transpose() *
                 T_map_live_sub.linear()).angle();
-            if (t_diff < cfg_.init.merge_trans_threshold_ &&
-                std::abs(r_diff) < cfg_.init.merge_rot_threshold_) {
+            if (t_diff < cfg_.init.merge_trans_threshold &&
+                std::abs(r_diff) < cfg_.init.merge_rot_threshold) {
                 merged = true;
-                if (fine_result->inlier_percent > hyp.seed_inlier_percent) {
+                if (c.inlier_percent > hyp.seed_inlier_percent) {
                     HB_DEBUG(this, "  merging {} -> {} hypothesis to existing {} -> {}"
                              " (replacing seed: {:.1f}% > {:.1f}%)",
-                             live_id, map_id, hyp.seed_live_id, hyp.seed_map_id,
-                             fine_result->inlier_percent, hyp.seed_inlier_percent);
+                             live_id, c.ref_id, hyp.seed_live_id, hyp.seed_map_id,
+                             c.inlier_percent, hyp.seed_inlier_percent);
                     hyp.seed_live_id        = live_id;
-                    hyp.seed_map_id         = map_id;
-                    hyp.T_seed_verified     = T_seed_verified;
-                    hyp.seed_information    = fine_result->information;
-                    hyp.seed_inlier_percent = fine_result->inlier_percent;
+                    hyp.seed_map_id         = c.ref_id;
+                    hyp.T_seed_verified     = c.T_ref_source;
+                    hyp.seed_information    = c.information;
+                    hyp.seed_inlier_percent = c.inlier_percent;
                 } else {
                     HB_DEBUG(this, "  merging {} -> {} hypothesis to existing {} -> {}"
                              " (keeping seed: {:.1f}% >= {:.1f}%)",
-                             live_id, map_id, hyp.seed_live_id, hyp.seed_map_id,
-                             hyp.seed_inlier_percent, fine_result->inlier_percent);
+                             live_id, c.ref_id, hyp.seed_live_id, hyp.seed_map_id,
+                             hyp.seed_inlier_percent, c.inlier_percent);
                 }
                 break;
             }
         }
         if (!merged) {
-            HB_DEBUG(this, "  creating {} -> {} hypothesis", live_id, map_id);
+            HB_DEBUG(this, "  creating {} -> {} hypothesis", live_id, c.ref_id);
             InitHypothesis hyp;
             hyp.T_map_live_subgraph  = T_map_live_sub;
             hyp.seed_live_id         = live_id;
-            hyp.seed_map_id          = map_id;
-            hyp.T_seed_verified      = T_seed_verified;
-            hyp.seed_information     = fine_result->information;
-            hyp.seed_inlier_percent  = fine_result->inlier_percent;
+            hyp.seed_map_id          = c.ref_id;
+            hyp.T_seed_verified      = c.T_ref_source;
+            hyp.seed_information     = c.information;
+            hyp.seed_inlier_percent  = c.inlier_percent;
             hypotheses_.push_back(hyp);
         }
     }
@@ -1530,84 +1325,15 @@ void GicpSlamNode::runBevGicpHypotheses(uint64_t live_id,
 
 void GicpSlamNode::rescoreHypotheses(
     const std::vector<uint64_t>& live_ids,
-    const std::unordered_map<uint64_t, small_gicp::PointCloud::Ptr>& cloud_cache) {
+    const std::unordered_map<uint64_t, Eigen::Isometry3d>& live_poses,
+    const std::unordered_map<uint64_t, small_gicp::PointCloud::Ptr>& cloud_cache,
+    const std::vector<BevRelocalizer::RefNode>& ref_nodes) {
     for (auto& hyp : hypotheses_) {
-        // The seed pair contributes an automatic positive vote: its GICP
-        // registration already passed the inlier gate when the hypothesis
-        // was created, so re-checking its own overlap would be redundant
-        // self-confirmation. A seed-only hypothesis therefore scores 1.0
-        // (one supporter, no contradictors), enough for PARTIAL; FOUND
-        // additionally requires at least one corroborating supporter so the
-        // score clears cfg_.init.accept_threshold_ and opens a gap over rivals.
-        hyp.supporters = 1;
-        hyp.contradictors = 0;
-        int neutral = 0;
-
-        for (uint64_t k_id : live_ids) {
-            if (k_id == hyp.seed_live_id) continue;
-            const auto cache_it = cloud_cache.find(k_id);
-            if (cache_it == cloud_cache.end() || !cache_it->second) continue;
-            const small_gicp::PointCloud::Ptr& cloud_k = cache_it->second;
-
-            Eigen::Isometry3d T_live_k;
-            {
-                std::lock_guard<std::mutex> lock(graph_mutex_);
-                if (!graph_->hasNode(k_id)) continue;
-                T_live_k = lidar_utils::poseToIsometry(*graph_->getNode(k_id).pose);
-            }
-
-            Eigen::Isometry3d T_map_live_k = hyp.T_map_live_subgraph * T_live_k;
-
-            uint64_t nearest_map_id = 0;
-            double min_dist = cfg_.slam.lc_search_radius_ + 1.0;
-            small_gicp::GaussianVoxelMap::Ptr nearest_gicp_map;
-            Eigen::Isometry3d T_map_m;
-            {
-                std::lock_guard<std::mutex> lock(graph_mutex_);
-                for (const auto& [m_id, m_node] : graph_->nodes()) {
-                    if (!m_node.is_loaded) continue;
-                    Eigen::Isometry3d T_cand = lidar_utils::poseToIsometry(*m_node.pose);
-                    double dist = (T_cand.translation().head<2>() -
-                                   T_map_live_k.translation().head<2>()).norm();
-                    if (dist < min_dist) {
-                        min_dist = dist;
-                        nearest_map_id = m_id;
-                        nearest_gicp_map = m_node.gicp_map;
-                        T_map_m = T_cand;
-                    }
-                }
-            }
-
-            if (min_dist <= cfg_.slam.lc_search_radius_ && nearest_gicp_map) {
-                Eigen::Isometry3d T_m_k = T_map_m.inverse() * T_map_live_k;
-                size_t overlap_inliers = lidar_utils::countOverlapInliers(
-                    *cloud_k, T_m_k, *nearest_gicp_map, cfg_.odom.gicp_max_correspondence_);
-                double overlap_inlier_percent =
-                    100.0 * static_cast<double>(overlap_inliers) /
-                    static_cast<double>(cloud_k->size());
-                const bool is_support =
-                    overlap_inlier_percent >= cfg_.init.min_inlier_percent_;
-                if (is_support) {
-                    hyp.supporters++;
-                } else {
-                    hyp.contradictors++;
-                }
-                // Per-node overlap is the key convergence signal: if correctly
-                // matched sequential nodes land just below cfg_.init.min_inlier_percent_,
-                // the overlap gate is what is blocking FOUND.
-                HB_DEBUG(this, "    rescore hyp({}->{}) node {}: map {} dist {:.2f}m "
-                         "overlap {:.1f}% [thresh {:.1f}%] -> {}",
-                         hyp.seed_live_id, hyp.seed_map_id, k_id, nearest_map_id,
-                         min_dist, overlap_inlier_percent, cfg_.init.min_inlier_percent_,
-                         is_support ? "SUPPORT" : "CONTRADICT");
-            } else {
-                neutral++;
-                HB_DEBUG(this, "    rescore hyp({}->{}) node {}: no map node within "
-                         "{:.1f}m (nearest {:.2f}m) -> neutral",
-                         hyp.seed_live_id, hyp.seed_map_id, k_id,
-                         cfg_.slam.lc_search_radius_, min_dist);
-            }
-        }
+        const auto score = bev_reloc_->scoreHypothesis(
+            hyp.T_map_live_subgraph, hyp.seed_live_id,
+            live_ids, live_poses, cloud_cache, ref_nodes);
+        hyp.supporters = score.supporters;
+        hyp.contradictors = score.contradictors;
 
         // Additive support score in live-node vote units, NOT normalized by
         // the number of evaluated nodes. Corroboration must raise the score so
@@ -1617,13 +1343,132 @@ void GicpSlamNode::rescoreHypotheses(
         // unmapped territory ties a corroborated correct match), collapsing the
         // FOUND gap and stranding the system in PARTIAL.
         hyp.aggregate_score = static_cast<float>(
-            hyp.supporters - cfg_.init.contradiction_penalty_ * hyp.contradictors);
+            hyp.supporters - cfg_.init.contradiction_penalty * hyp.contradictors);
 
         HB_DEBUG(this, "  hyp({}->{}) score {:.2f}: supporters {} contradictors {} "
                  "neutral {} (of {} live nodes)",
                  hyp.seed_live_id, hyp.seed_map_id, hyp.aggregate_score,
-                 hyp.supporters, hyp.contradictors, neutral, live_ids.size());
+                 hyp.supporters, hyp.contradictors, score.neutral, live_ids.size());
     }
+}
+
+// ---------------------------------------------------------------------------
+// initThreadFunc() decision helpers
+// ---------------------------------------------------------------------------
+
+GicpSlamNode::FoundResult GicpSlamNode::applyFoundTransition(
+    const InitHypothesis& best, float score_best, float gap, size_t num_live_ids) {
+    FoundResult result;
+    std::lock_guard<std::mutex> lock(graph_mutex_);
+
+    const bool seeds_exist =
+        graph_->hasNode(best.seed_live_id) && graph_->hasNode(best.seed_map_id);
+    const bool seed_is_true_node =
+        seeds_exist &&
+        (!startup_provisional_id_ || best.seed_live_id != *startup_provisional_id_);
+    const bool corroborated  = best.supporters >= 2;
+    const bool meets_accept  = score_best >= cfg_.init.accept_threshold;
+    const bool meets_gap     = gap >= cfg_.init.gap_threshold;
+
+    if (!(seed_is_true_node && corroborated && meets_accept && meets_gap)) {
+        HB_INFO_THROTTLE(this, get_clock(), 3000,
+            "FOUND blocked: best {}->{} score {:.2f} (supporters {}, "
+            "contradictors {}) gap {:.2f}; gates true_node={} "
+            "corroborated(>=2)={} accept(>={:.1f})={} gap(>={:.1f})={} "
+            "[{} hypotheses, {} live nodes]",
+            best.seed_live_id, best.seed_map_id, score_best,
+            best.supporters, best.contradictors, gap,
+            seed_is_true_node, corroborated, cfg_.init.accept_threshold,
+            meets_accept, cfg_.init.gap_threshold, meets_gap,
+            hypotheses_.size(), num_live_ids);
+        return result;
+    }
+
+    result.applied = true;
+    init_state_ = InitState::FOUND;
+
+    Pose6d delta = lidar_utils::isometryToPose(best.T_seed_verified.inverse());
+    graph_->anchorToMap(best.T_map_live_subgraph,
+                        best.seed_live_id, best.seed_map_id,
+                        delta, best.seed_information);
+    {
+        std::lock_guard<std::mutex> tf_lock(tf_mutex_);
+        T_provisional_offset_ = Eigen::Isometry3d::Identity();
+    }
+
+    graph_->optimize(cfg_.slam.ceres_max_iterations);
+    updateMapOdomTf();
+    broadcastMapOdomTf(false);
+    broadcastMapOdomTf();
+    publish_heavy_pending_ = true;
+
+    for (const auto& [id, node] : graph_->nodes()) {
+        if (!node.is_loaded && id != best.seed_live_id) {
+            result.requeue.push_back(id);
+        }
+    }
+
+    HB_INFO(this, "Global localization FOUND! Anchored live graph to map "
+            "node {}. Re-queuing {} pre-FOUND live nodes for LC.",
+            best.seed_map_id, result.requeue.size());
+    slam_anchored_pub_->publish(std_msgs::msg::Bool{}.set__data(true));
+    init_running_ = false;
+
+    return result;
+}
+
+bool GicpSlamNode::applyPartialTransition(
+    const InitHypothesis& best, float score_best, float gap, PartialLogState& state) {
+    if (score_best < cfg_.init.partial_threshold) return false;
+
+    bool anchor_changed = false;
+    std::lock_guard<std::mutex> lock(graph_mutex_);
+
+    if (!graph_->hasNode(best.seed_live_id) || !graph_->hasNode(best.seed_map_id)) {
+        return false;
+    }
+
+    init_state_ = InitState::PARTIAL;
+
+    Pose6d delta = lidar_utils::isometryToPose(best.T_seed_verified.inverse());
+    graph_->setProvisionalEdge(best.seed_live_id, best.seed_map_id,
+                               delta, best.seed_information);
+    updateMapOdomTf(best.T_map_live_subgraph);
+
+    const double anchor_dt =
+        (best.T_map_live_subgraph.translation() - state.last_T.translation()).norm();
+    const double anchor_dr = std::abs(Eigen::AngleAxisd(
+        state.last_T.linear().transpose() * best.T_map_live_subgraph.linear()).angle());
+    const bool seed_changed =
+        best.seed_live_id != state.last_seed_live ||
+        best.seed_map_id  != state.last_seed_map;
+    const bool anchor_moved =
+        anchor_dt > cfg_.init.merge_trans_threshold ||
+        anchor_dr > cfg_.init.merge_rot_threshold;
+
+    if (!state.announced) {
+        HB_INFO(this, "Initialization PARTIAL: anchored to map node {} via "
+                "live node {} (score {:.2f}, gap {:.2f}).",
+                best.seed_map_id, best.seed_live_id, score_best, gap);
+        anchor_changed = true;
+    } else if (seed_changed || anchor_moved) {
+        HB_INFO(this, "PARTIAL anchor changed: map node {} -> {} (moved "
+                "{:.2f} m, {:.3f} rad, score {:.2f}, gap {:.2f}).",
+                state.last_seed_map, best.seed_map_id, anchor_dt, anchor_dr,
+                score_best, gap);
+        anchor_changed = true;
+    } else {
+        HB_INFO_THROTTLE(this, get_clock(), 5000,
+                         "Initialization PARTIAL: best score {:.2f} (gap {:.2f})",
+                         score_best, gap);
+    }
+
+    state.announced      = true;
+    state.last_seed_live = best.seed_live_id;
+    state.last_seed_map  = best.seed_map_id;
+    state.last_T         = best.T_map_live_subgraph;
+
+    return anchor_changed;
 }
 
 // ---------------------------------------------------------------------------
@@ -1690,35 +1535,11 @@ void GicpSlamNode::runRecoverySweep() {
     }
 }
 
-const BevImage& GicpSlamNode::recoveryReferenceBev(
-    const std::vector<const MapNode*>& refs, uint64_t pose_gen) {
-    std::vector<uint64_t> ids;
-    ids.reserve(refs.size());
-    for (const auto* n : refs) ids.push_back(n->id);
-    std::sort(ids.begin(), ids.end());
-
-    // Reuse the cache when neither the trusted membership nor the graph pose
-    // generation has changed since the last build. Otherwise rebuild from scratch
-    // (a rasterized aggregate cannot track pose shifts incrementally). The forward
-    // sweep usually changes membership by a single appended node, so this is the
-    // dominant (cheap) path only when poses are stable.
-    if (pose_gen == recovery_ref_gen_ && ids == recovery_ref_ids_ &&
-        !recovery_ref_bev_.image.empty()) {
-        return recovery_ref_bev_;
-    }
-    // Single-threaded: a low-priority background rebuild must not spawn a worker
-    // pool that competes with the odom worker.
-    recovery_ref_bev_ = buildAggregateBevImage(refs, cfg_.init.bev, /*num_threads=*/1);
-    recovery_ref_gen_ = pose_gen;
-    recovery_ref_ids_ = std::move(ids);
-    return recovery_ref_bev_;
-}
-
 GicpSlamNode::RecoveryOutcome GicpSlamNode::recoveryStep(uint64_t query_id) {
     using Outcome = RecoveryOutcome;
 
-    std::vector<MapNode>          ref_nodes_bev;   // deep-copied pose + aliased leaf for BEV
-    std::vector<RecoveryRefSnap>  ref_nodes;       // for nearest-node GICP
+    std::vector<MapNode>                 ref_nodes_bev;  // deep-copied pose + aliased leaf for BEV
+    std::vector<BevRelocalizer::RefNode> ref_nodes;      // for nearest-node GICP
     std::vector<uint64_t>         ref_ids;         // reference membership (recorded on failure)
     std::unordered_set<uint64_t>  distant_refs;    // refs topologically distant from the query
     std::vector<uint64_t>         cluster_ids;     // diverged cluster (re-anchored together)
@@ -1740,9 +1561,9 @@ GicpSlamNode::RecoveryOutcome GicpSlamNode::recoveryStep(uint64_t query_id) {
         // below -- far cheaper than a graphDistance() call per node, and it bounds
         // how long graph_mutex_ is held (which would otherwise block node creation).
         const auto near_all = graph_->graphDistancesFrom(
-            query_id, cfg_.reloc.topo_hops_, SlamGraph::EdgeSet::ALL_REAL);
+            query_id, cfg_.reloc.topo_hops, SlamGraph::EdgeSet::ALL_REAL);
         const auto cluster_dist = graph_->graphDistancesFrom(
-            query_id, cfg_.reloc.partition_hops_, SlamGraph::EdgeSet::ODOMETRY_ONLY);
+            query_id, cfg_.reloc.partition_hops, SlamGraph::EdgeSet::ODOMETRY_ONLY);
 
         // Candidate predicate: a geometrically-near, topologically-distant older
         // node that standard loop closure has already attempted and failed. A node
@@ -1751,7 +1572,7 @@ GicpSlamNode::RecoveryOutcome GicpSlamNode::recoveryStep(uint64_t query_id) {
         const auto lc_outer = lc_attempts.find(query_id);
         int failed_distant = 0;
         for (uint64_t cid :
-             graph_->findLoopClosureCandidates(query_id, cfg_.slam.lc_search_radius_)) {
+             graph_->findLoopClosureCandidates(query_id, cfg_.slam.lc_search_radius)) {
             if (near_all.count(cid)) continue;  // topologically near -> already constrained
             // findLoopClosureCandidates already excludes LC-edge-bound nodes, so a
             // returned candidate present in lc_attempts_ is a failed (not closed) LC.
@@ -1771,7 +1592,7 @@ GicpSlamNode::RecoveryOutcome GicpSlamNode::recoveryStep(uint64_t query_id) {
             if (id < query_id) older.push_back(id);
         }
         std::sort(older.begin(), older.end());
-        const size_t buf = static_cast<size_t>(cfg_.reloc.ref_buffer_nodes_);
+        const size_t buf = static_cast<size_t>(cfg_.reloc.ref_buffer_nodes);
         const size_t keep = older.size() > buf ? older.size() - buf : 0;
         older.resize(keep);
         if (older.empty()) return Outcome::kNoCandidate;
@@ -1784,10 +1605,10 @@ GicpSlamNode::RecoveryOutcome GicpSlamNode::recoveryStep(uint64_t query_id) {
             copy.pose     = std::make_shared<Pose6d>(*rn.pose);  // deep copy (stable)
             copy.leaf_map = rn.leaf_map;                          // alias keeps cloud alive
             ref_nodes_bev.push_back(std::move(copy));
-            RecoveryRefSnap rs;
-            rs.id            = rid;
-            rs.pose          = lidar_utils::poseToIsometry(*rn.pose);
-            rs.gicp_map      = rn.gicp_map;
+            BevRelocalizer::RefNode rs;
+            rs.id              = rid;
+            rs.pose            = lidar_utils::poseToIsometry(*rn.pose);
+            rs.gicp_map        = rn.gicp_map;
             rs.coarse_gicp_map = rn.coarse_gicp_map;
             ref_nodes.push_back(rs);
             ref_ids.push_back(rid);
@@ -1800,7 +1621,7 @@ GicpSlamNode::RecoveryOutcome GicpSlamNode::recoveryStep(uint64_t query_id) {
         // Gated on ref_ids (the set actually recorded on failure) so the gate and
         // the record stay consistent and a failed query cannot re-fire forever.
         if (!graph_->bevAttemptAllowed(query_id, ref_ids,
-                                       cfg_.reloc.attempt_trans_, cfg_.reloc.attempt_rot_)) {
+                                       cfg_.reloc.attempt_trans, cfg_.reloc.attempt_rot)) {
             return Outcome::kGated;
         }
 
@@ -1829,7 +1650,7 @@ GicpSlamNode::RecoveryOutcome GicpSlamNode::recoveryStep(uint64_t query_id) {
     // or rasterization cost. A throttled query is left unmarked so it is
     // reconsidered once the interval elapses.
     const double now_s = now().seconds();
-    if (now_s - last_recovery_attempt_s_ < cfg_.reloc.min_interval_sec_) {
+    if (now_s - last_recovery_attempt_s_ < cfg_.reloc.min_interval_sec) {
         return Outcome::kThrottled;
     }
     last_recovery_attempt_s_ = now_s;
@@ -1843,10 +1664,10 @@ GicpSlamNode::RecoveryOutcome GicpSlamNode::recoveryStep(uint64_t query_id) {
     // Extract point clouds outside graph_mutex_ (leaf maps are immutable after node
     // creation and kept alive by the aliased shared_ptrs above).
     query_cloud = lidar_utils::extractSourceCloud(
-        *query_leaf, cfg_.slam.map_knn_, kRecoveryThreads);
+        *query_leaf, cfg_.slam.map_knn, kRecoveryThreads);
     if (!query_cloud || query_cloud->empty()) return Outcome::kGated;
     for (auto& cs : cluster_snaps) {
-        cs.cloud = lidar_utils::extractSourceCloud(*cs.leaf, cfg_.slam.map_knn_, kRecoveryThreads);
+        cs.cloud = lidar_utils::extractSourceCloud(*cs.leaf, cfg_.slam.map_knn, kRecoveryThreads);
     }
     cluster_snaps.erase(
         std::remove_if(cluster_snaps.begin(), cluster_snaps.end(),
@@ -1860,7 +1681,7 @@ GicpSlamNode::RecoveryOutcome GicpSlamNode::recoveryStep(uint64_t query_id) {
 
     if (!rec.valid) return Outcome::kGated;
 
-    const bool accept = rec.have_hyp && rec.supporters >= cfg_.reloc.min_supporters_;
+    const bool accept = rec.have_hyp && rec.supporters >= cfg_.reloc.min_supporters;
 
     // ---- Commit (accept) or record the failed attempt, under graph_mutex_ ----
     bool committed = false;
@@ -1876,7 +1697,7 @@ GicpSlamNode::RecoveryOutcome GicpSlamNode::recoveryStep(uint64_t query_id) {
             graph_->transformNodes(valid_cluster, rec.T_map_live_sub);
             const Pose6d delta = lidar_utils::isometryToPose(rec.T_seed_verified.inverse());
             graph_->addLoopClosureEdge(query_id, rec.seed_ref_id, delta, rec.seed_info);
-            graph_->optimize(cfg_.slam.ceres_max_iterations_);
+            graph_->optimize(cfg_.slam.ceres_max_iterations);
             graph_->clearLoopClosureAttempts(valid_cluster);
             graph_->clearBevAttempts(valid_cluster);
             updateMapOdomTf();
@@ -1893,7 +1714,7 @@ GicpSlamNode::RecoveryOutcome GicpSlamNode::recoveryStep(uint64_t query_id) {
             HB_INFO(this,
                     "Map re-lock attempt for query {}: no accepted hypothesis "
                     "(have_hyp {}, supporters {}/{}, ncc_ambiguous {}); reference marked.",
-                    query_id, rec.have_hyp, rec.supporters, cfg_.reloc.min_supporters_,
+                    query_id, rec.have_hyp, rec.supporters, cfg_.reloc.min_supporters,
                     rec.ncc_ambiguous);
         }
     }
@@ -1913,7 +1734,7 @@ GicpSlamNode::RecoveryOutcome GicpSlamNode::recoveryStep(uint64_t query_id) {
 GicpSlamNode::RecoveryGicpResult GicpSlamNode::runRecoveryGicp(
     uint64_t query_id,
     const std::vector<MapNode>& ref_nodes_bev,
-    const std::vector<RecoveryRefSnap>& ref_nodes,
+    const std::vector<BevRelocalizer::RefNode>& ref_nodes,
     const std::vector<RecoveryClusterSnap>& cluster_snaps,
     const std::unordered_set<uint64_t>& distant_refs,
     const Eigen::Isometry3d& T_live_query,
@@ -1921,10 +1742,11 @@ GicpSlamNode::RecoveryGicpResult GicpSlamNode::runRecoveryGicp(
     uint64_t pose_gen) {
     RecoveryGicpResult out;
 
+    // Build (or reuse cached) reference BEV via the engine.
     std::vector<const MapNode*> ref_ptrs;
     ref_ptrs.reserve(ref_nodes_bev.size());
     for (const auto& n : ref_nodes_bev) ref_ptrs.push_back(&n);
-    const BevImage ref_bev = recoveryReferenceBev(ref_ptrs, pose_gen);
+    const BevImage& ref_bev = bev_reloc_->buildReferenceBev(ref_ptrs, pose_gen, /*threads=*/1);
     if (ref_bev.image.empty()) {
         out.valid = false;
         return out;
@@ -1932,79 +1754,38 @@ GicpSlamNode::RecoveryGicpResult GicpSlamNode::runRecoveryGicp(
 
     reloc_attempt_count_.fetch_add(1, std::memory_order_relaxed);
 
-    cv::Mat query_bev = buildQueryBevImage(query_cloud, cfg_.init.bev);
-    auto debug = matchBevTemplatesDebug(ref_bev, query_bev, cfg_.init.bev);
-    const auto& matches = debug.matches;
-    publishBevDebug(debug, now());
+    // Run BEV-NCC + top-M GICP via the engine (single-threaded; see recoveryStep).
+    auto eng = bev_reloc_->generateCandidates(
+        ref_bev, ref_nodes, distant_refs, query_cloud, /*num_threads=*/1);
+    publishBevDebug(eng.debug, now());
 
-    out.ncc_ambiguous = cfg_.reloc.ncc_margin_ > 0.0 && matches.size() >= 2 &&
-        (matches[0].score - matches[1].score) < cfg_.reloc.ncc_margin_;
+    out.ncc_ambiguous = cfg_.reloc.ncc_margin > 0.0 &&
+        eng.debug.matches.size() >= 2 &&
+        (eng.debug.matches[0].score - eng.debug.matches[1].score) <
+            static_cast<float>(cfg_.reloc.ncc_margin);
 
-    // Single-threaded: low-priority background task must not oversubscribe CPU.
-    const int kRecoveryThreads = 1;
-
-    small_gicp::RegistrationSetting coarse_setting;
-    coarse_setting.type = small_gicp::RegistrationSetting::VGICP;
-    coarse_setting.max_correspondence_distance = cfg_.slam.lc_coarse_corr_dist_;
-    coarse_setting.max_iterations              = cfg_.slam.lc_coarse_max_iter_;
-    coarse_setting.num_threads                 = kRecoveryThreads;
-    small_gicp::RegistrationSetting fine_setting;
-    fine_setting.type = small_gicp::RegistrationSetting::VGICP;
-    fine_setting.max_correspondence_distance = cfg_.odom.gicp_max_correspondence_;
-    fine_setting.max_iterations              = cfg_.odom.gicp_max_iterations_;
-    fine_setting.num_threads                 = kRecoveryThreads;
-
-    // Nearest reference node (with a gicp_map) to a map-frame position.
-    auto nearest_ref = [&](double x, double y) -> const RecoveryRefSnap* {
-        const RecoveryRefSnap* best = nullptr;
-        double best_d = std::numeric_limits<double>::max();
+    // Apply the recovery-specific consistency gate and select the best candidate.
+    for (const auto& c : eng.candidates) {
+        // Find the ref node pose to reconstruct the init guess for the gate.
+        Eigen::Isometry3d T_ref;
+        bool found_ref = false;
         for (const auto& r : ref_nodes) {
-            const double d = std::hypot(r.pose.translation().x() - x,
-                                        r.pose.translation().y() - y);
-            if (d < best_d) { best_d = d; best = &r; }
+            if (r.id == c.ref_id) { T_ref = r.pose; found_ref = true; break; }
         }
-        return best;
-    };
+        if (!found_ref) continue;
 
-    const size_t top_m = out.ncc_ambiguous ? 0 :
-        std::min<size_t>(static_cast<size_t>(cfg_.init.top_m_gicp_), matches.size());
-    for (size_t i = 0; i < top_m; ++i) {
-        const auto& match = matches[i];
-        const RecoveryRefSnap* ref = nearest_ref(static_cast<double>(match.x),
-                                                 static_cast<double>(match.y));
-        if (!ref || !ref->gicp_map) continue;
-        if (!distant_refs.count(ref->id)) continue;
-
-        const double z_map = ref->pose.translation().z();
-        Eigen::Isometry3d T_map_live = Eigen::Isometry3d::Identity();
-        T_map_live.translation() = Eigen::Vector3d(
-            static_cast<double>(match.x), static_cast<double>(match.y), z_map);
-        T_map_live.linear() = Eigen::AngleAxisd(
-            static_cast<double>(match.theta), Eigen::Vector3d::UnitZ()).toRotationMatrix();
-        Eigen::Isometry3d T_init = ref->pose.inverse() * T_map_live;
-
-        auto fine = lidar_utils::registerCoarseToFine(
-            ref->coarse_gicp_map.get(), *ref->gicp_map, query_cloud, T_init,
-            coarse_setting, fine_setting,
-            cfg_.slam.lc_coarse_min_inlier_percent_,
-            static_cast<double>(cfg_.init.min_inlier_percent_));
-        if (!fine) continue;
-
-        // Consistency gate: large heading correction means a wrong, rotated match.
-        const Eigen::Isometry3d init_guess = ref->pose.inverse() * T_live_query;
+        const Eigen::Isometry3d init_guess = T_ref.inverse() * T_live_query;
         double rot_corr = 0.0, trans_corr = 0.0;
-        if (!loopClosureCorrectionOk(init_guess, fine->T_target_source,
-                                     rot_corr, trans_corr)) {
+        if (!loopClosureCorrectionOk(init_guess, c.T_ref_source, rot_corr, trans_corr)) {
             continue;
         }
-
-        if (fine->inlier_percent > out.best_inlier) {
-            out.best_inlier     = fine->inlier_percent;
-            out.seed_ref_id     = ref->id;
-            out.T_seed_verified = fine->T_target_source;
-            out.seed_info       = fine->information;
-            out.seed_ncc        = static_cast<double>(match.score);
-            out.T_map_live_sub  = ref->pose * out.T_seed_verified * T_live_query.inverse();
+        if (c.inlier_percent > out.best_inlier) {
+            out.best_inlier     = c.inlier_percent;
+            out.seed_ref_id     = c.ref_id;
+            out.T_seed_verified = c.T_ref_source;
+            out.seed_info       = c.information;
+            out.seed_ncc        = c.ncc_score;
+            out.T_map_live_sub  = T_ref * c.T_ref_source * T_live_query.inverse();
             out.have_hyp        = true;
         }
     }
@@ -2012,26 +1793,12 @@ GicpSlamNode::RecoveryGicpResult GicpSlamNode::runRecoveryGicp(
     // Corroboration: mirrors the FOUND supporters>=2 bar so a single wrong match
     // in repetitive geometry cannot relock the graph.
     if (out.have_hyp) {
-        out.supporters = 1;
+        std::vector<std::pair<Eigen::Isometry3d, const small_gicp::PointCloud*>> cluster;
+        cluster.reserve(cluster_snaps.size());
         for (const auto& cs : cluster_snaps) {
-            const Eigen::Isometry3d pred = out.T_map_live_sub * cs.pose;
-            const RecoveryRefSnap* ref = nearest_ref(pred.translation().x(),
-                                                     pred.translation().y());
-            if (!ref || !ref->gicp_map) continue;
-            const Eigen::Isometry3d c_init = ref->pose.inverse() * pred;
-            Eigen::Isometry3d c_fine_init = c_init;
-            if (ref->coarse_gicp_map) {
-                auto coarse = lidar_utils::registerClouds(
-                    *ref->coarse_gicp_map, *cs.cloud, c_init, coarse_setting,
-                    cfg_.slam.lc_coarse_min_inlier_percent_);
-                if (!coarse) continue;
-                c_fine_init = coarse->T_target_source;
-            }
-            auto fine = lidar_utils::registerClouds(
-                *ref->gicp_map, *cs.cloud, c_fine_init, fine_setting,
-                static_cast<double>(cfg_.init.min_inlier_percent_));
-            if (fine) ++out.supporters;
+            cluster.emplace_back(cs.pose, cs.cloud.get());
         }
+        out.supporters = bev_reloc_->corroborate(out.T_map_live_sub, ref_nodes, cluster);
     }
     return out;
 }
@@ -2066,11 +1833,11 @@ void GicpSlamNode::broadcastMapOdomTf(bool future_stamp) {
     std::lock_guard<std::mutex> lock(tf_mutex_);
 
     const rclcpp::Duration period =
-        rclcpp::Duration::from_seconds(1.0 / cfg_.slam.tf_publish_rate_);
+        rclcpp::Duration::from_seconds(1.0 / cfg_.general.tf_publish_rate);
     geometry_msgs::msg::TransformStamped ts = tf2::eigenToTransform(T_map_odom_);
     ts.header.stamp    = future_stamp ? now() + period * 1.5 : now();
-    ts.header.frame_id = cfg_.general.map_frame_;
-    ts.child_frame_id  = cfg_.general.odom_frame_;
+    ts.header.frame_id = cfg_.general.map_frame;
+    ts.child_frame_id  = cfg_.general.odom_frame;
     tf_broadcaster_->sendTransform(ts);
 }
 
@@ -2121,7 +1888,7 @@ void GicpSlamNode::publishGraphMarkers(const rclcpp::Time& stamp) {
     // reverse, so there is no lock-order inversion.
     if (graph_pub_->get_subscription_count() == 0) return;
     auto markers = visualization::buildGraphMarkers(
-        displayNodes(), graph_->edges(), cfg_.general.map_frame_, stamp);
+        displayNodes(), graph_->edges(), cfg_.general.map_frame, stamp);
     const uint64_t version = graph_->graphVersion();
     std::lock_guard<std::mutex> pub_lock(pub_mutex_);
     if (version > last_pub_graph_ver_) {
@@ -2165,20 +1932,20 @@ void GicpSlamNode::publishHeavy(const rclcpp::Time& stamp) {
                 if (!node.is_loaded) live_nodes.emplace(id, node);
             }
             cloud_msg = visualization::buildMapCloud(
-                live_nodes, cfg_.general.map_frame_, stamp, cfg_.slam.map_publish_voxel_size_);
+                live_nodes, cfg_.general.map_frame, stamp, cfg_.slam.map_publish_voxel_size);
         } else {
             cloud_msg = visualization::buildMapCloud(
-                display, cfg_.general.map_frame_, stamp, cfg_.slam.map_publish_voxel_size_);
+                display, cfg_.general.map_frame, stamp, cfg_.slam.map_publish_voxel_size);
         }
     }
     if (want_colored) {
         visualization::buildNodeColoredMapMarkers(
-            node_colored_map_markers_, display, cfg_.general.map_frame_, stamp);
+            node_colored_map_markers_, display, cfg_.general.map_frame, stamp);
     }
     visualization_msgs::msg::MarkerArray graph_msg;
     if (want_graph) {
         graph_msg = visualization::buildGraphMarkers(
-            display, edges, cfg_.general.map_frame_, stamp);
+            display, edges, cfg_.general.map_frame, stamp);
     }
 
     // Publish under pub_mutex_, gated by graph version so a snapshot older than what
@@ -2198,10 +1965,10 @@ void GicpSlamNode::publishHeavy(const rclcpp::Time& stamp) {
     last_pub_stamp_ = stamp.seconds();
 }
 
-void GicpSlamNode::publishBevMap(const rclcpp::Time& stamp) {
-    if (aggregate_bev_.image.empty() || bev_map_pub_->get_subscription_count() == 0) return;
+void GicpSlamNode::publishBevMap(const BevImage& bev, const rclcpp::Time& stamp) {
+    if (bev.image.empty() || bev_map_pub_->get_subscription_count() == 0) return;
     bev_map_pub_->publish(
-        visualization::buildBevMapImage(aggregate_bev_, cfg_.general.map_frame_, stamp));
+        visualization::buildBevMapImage(bev, cfg_.general.map_frame, stamp));
 }
 
 void GicpSlamNode::publishBevDebug(
@@ -2210,11 +1977,11 @@ void GicpSlamNode::publishBevDebug(
     if (bev_ncc_pub_->get_subscription_count() > 0 && !debug.best_ncc_heatmap.empty()) {
         bev_ncc_pub_->publish(
             visualization::buildBevNccHeatmapImage(
-                debug.best_ncc_heatmap, cfg_.general.map_frame_, stamp));
+                debug.best_ncc_heatmap, cfg_.general.map_frame, stamp));
     }
     if (bev_candidates_pub_->get_subscription_count() > 0 && !debug.matches.empty()) {
         bev_candidates_pub_->publish(
-            visualization::buildBevCandidateMarkers(debug.matches, cfg_.general.map_frame_, stamp));
+            visualization::buildBevCandidateMarkers(debug.matches, cfg_.general.map_frame, stamp));
     }
 }
 
@@ -2226,8 +1993,8 @@ void GicpSlamNode::onSaveMap(
     const std_srvs::srv::Trigger::Request::SharedPtr /*req*/,
     std_srvs::srv::Trigger::Response::SharedPtr res) {
     std::lock_guard<std::mutex> lock(graph_mutex_);
-    res->success = saveToFile(cfg_.general.map_path_, *graph_);
-    res->message = res->success ? "Map saved to " + cfg_.general.map_path_ : "Save failed";
+    res->success = saveToFile(cfg_.general.map_path, *graph_);
+    res->message = res->success ? "Map saved to " + cfg_.general.map_path : "Save failed";
 }
 
 void GicpSlamNode::onSetLocalizationOnly(
@@ -2257,13 +2024,13 @@ std::optional<Eigen::Isometry3d> GicpSlamNode::lookupBaseSensorTf(
     const std::string& sensor_frame, const rclcpp::Time& stamp) {
     try {
         auto ts = tf_buffer_->lookupTransform(
-            cfg_.general.base_frame_, sensor_frame, stamp,
+            cfg_.general.base_frame, sensor_frame, stamp,
             rclcpp::Duration::from_seconds(0.1));
         return tf2::transformToEigen(ts);
     }
     catch (const tf2::TransformException& ex) {
         HB_WARN_THROTTLE(this, get_clock(), 5000, "TF lookup {} -> {} failed: {}", sensor_frame,
-                         cfg_.general.base_frame_, ex.what());
+                         cfg_.general.base_frame, ex.what());
         return std::nullopt;
     }
 }

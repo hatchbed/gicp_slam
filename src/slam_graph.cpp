@@ -234,6 +234,22 @@ void SlamGraph::clearProvisionalEdges() {
     ++graph_version_;
 }
 
+void SlamGraph::setProvisionalEdge(
+    uint64_t from, uint64_t to, const Pose6d& delta, const Info6d& information) {
+    clearProvisionalEdges();
+    addProvisionalEdge(from, to, delta, information);
+}
+
+void SlamGraph::anchorToMap(
+    const Eigen::Isometry3d& T_map_live,
+    uint64_t live_id, uint64_t map_id,
+    const Pose6d& delta, const Info6d& information) {
+    transformLiveNodes(T_map_live);
+    clearProvisionalEdges();
+    addLoopClosureEdge(live_id, map_id, delta, information);
+    if (!localization_only_) unlockLoadedNodes();
+}
+
 void SlamGraph::addEdge(
     EdgeType type, uint64_t from, uint64_t to,
     const Pose6d& delta, const Info6d& information) {
