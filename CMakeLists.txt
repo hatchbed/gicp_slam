@@ -26,7 +26,9 @@ add_library(${PROJECT_NAME} SHARED
   src/bev_image.cpp
   src/diagnostics.cpp
   src/gicp_slam_node.cpp
+  src/lidar_odometry.cpp
   src/lidar_utils.cpp
+  src/parameters.cpp
   src/serialization.cpp
   src/slam_graph.cpp
   src/visualization.cpp
@@ -110,7 +112,8 @@ if(BUILD_TESTING)
       test_ceres_factors
       test_bev_coords
       test_serialization
-      test_register_coarse_to_fine)
+      test_register_coarse_to_fine
+      test_lidar_odometry)
     ament_add_gtest(${test_name} test/${test_name}.cpp)
     target_link_libraries(${test_name} ${PROJECT_NAME})
   endforeach()
