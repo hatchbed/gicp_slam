@@ -45,8 +45,7 @@ namespace gicp_slam {
 
 BevImage buildAggregateBevImage(
     const std::vector<const MapNode*>& loaded_nodes,
-    const BevParams& params,
-    int num_threads)
+    const BevParams& params)
 {
     if (loaded_nodes.empty()) {
         return {};
@@ -95,7 +94,7 @@ BevImage buildAggregateBevImage(
 
         // extractSourceCloud flattens the voxelmap; num_neighbors=1 is the minimum
         // required to avoid a crash but the resulting normals are unused here.
-        auto cloud = lidar_utils::extractSourceCloud(*node->leaf_map, 1, num_threads);
+        auto cloud = lidar_utils::extractSourceCloud(*node->leaf_map, 1);
         if (!cloud || cloud->empty()) continue;
 
         const Eigen::Isometry3d& T_map_node = poses[idx];
@@ -262,8 +261,7 @@ void evaluateBevLocalization(
     const std::vector<const MapNode*>& loaded_nodes,
     const BevImage& aggregate_bev,
     const BevParams& params,
-    int top_m,
-    int num_threads)
+    int top_m)
 {
     if (loaded_nodes.empty() || aggregate_bev.image.empty()) {
         return;
@@ -283,7 +281,7 @@ void evaluateBevLocalization(
     nodes.reserve(loaded_nodes.size());
     for (const auto* node : loaded_nodes) {
         if (!node->leaf_map) continue;
-        auto cloud = lidar_utils::extractSourceCloud(*node->leaf_map, 1, num_threads);
+        auto cloud = lidar_utils::extractSourceCloud(*node->leaf_map, 1);
         if (!cloud || cloud->empty()) continue;
         const Eigen::Isometry3d T = lidar_utils::poseToIsometry(*node->pose);
         nodes.push_back({node->id,
@@ -489,7 +487,7 @@ void evaluateBevLocalization(
             agg_ptr = &aggregate_bev;
         } else {
             HB_INFO("bev_eval", "  res={:.3f} m/px: building aggregate BEV ...", res);
-            agg_local = buildAggregateBevImage(loaded_nodes, rp, num_threads);
+            agg_local = buildAggregateBevImage(loaded_nodes, rp);
             if (agg_local.image.empty()) continue;
             agg_ptr = &agg_local;
             HB_INFO("bev_eval", "  res={:.3f} m/px: aggregate BEV ready ({}x{} px).",
@@ -676,8 +674,7 @@ void evaluateBevGicpTopM(
     const std::vector<const MapNode*>& loaded_nodes,
     const BevImage& aggregate_bev,
     const BevParams& bev_params,
-    const BevGicpEvalSettings& settings,
-    int num_threads)
+    const BevGicpEvalSettings& settings)
 {
     if (loaded_nodes.empty() || aggregate_bev.image.empty()) return;
 
@@ -695,13 +692,11 @@ void evaluateBevGicpTopM(
     coarse_setting.type = small_gicp::RegistrationSetting::VGICP;
     coarse_setting.max_correspondence_distance = settings.coarse_corr_dist;
     coarse_setting.max_iterations              = settings.coarse_max_iter;
-    coarse_setting.num_threads                 = num_threads;
 
     small_gicp::RegistrationSetting fine_setting;
     fine_setting.type = small_gicp::RegistrationSetting::VGICP;
     fine_setting.max_correspondence_distance = settings.fine_corr_dist;
     fine_setting.max_iterations              = settings.fine_max_iter;
-    fine_setting.num_threads                 = num_threads;
 
     HB_INFO("bev_eval",
             "Phase 3: GICP top-M sweep ({} nodes, max_m={}, "
@@ -728,7 +723,7 @@ void evaluateBevGicpTopM(
 
         // Extract source cloud with proper KNN so normals are usable by GICP.
         auto source = lidar_utils::extractSourceCloud(
-            *node_a->leaf_map, settings.source_knn, num_threads);
+            *node_a->leaf_map, settings.source_knn);
         if (!source || source->empty()) {
             HB_WARN("bev_eval", "  node {}: empty source cloud, skipping.", node_a->id);
             continue;

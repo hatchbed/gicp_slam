@@ -120,6 +120,10 @@ void GicpSlamParams::declareGeneralParams(hatchbed_common::ParamHandler& params)
     params.param(&general.tf_publish_rate, "tf_publish_rate", 10.0,
                  "Rate [Hz] at which the map->odom TF is broadcast")
                  .min(1.0).max(200.0).declare();
+    params.param(&general.compute_threads, "compute_threads", 4,
+                 "Max threads for TBB parallel compute (preprocessing, registration, BEV). "
+                 "Distinct from the fixed-role coordination threads (odom, graph, LC, recovery).")
+                 .min(1).max(64).declare();
 }
 
 void GicpSlamParams::declareOdometryParams(hatchbed_common::ParamHandler& params) {
@@ -145,9 +149,6 @@ void GicpSlamParams::declareOdometryParams(hatchbed_common::ParamHandler& params
     params.param(&odom.coarse_max_iter, "odom_coarse_max_iter", 15,
                  "Max GICP iterations for the coarse stage of the odom fallback")
                  .min(1).max(100).dynamic().declare();
-    params.param(&odom.num_threads, "num_threads", 4,
-                 "Threads for GICP preprocessing and registration")
-                 .min(1).max(16).declare();
     params.param(&odom.pose_buffer_max_age, "pose_buffer_max_age", 30.0,
                  "Seconds of dead-reckoning history retained in the pose buffer. "
                  "A larger window prevents aged-out trigger scans from injecting "

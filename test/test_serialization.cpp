@@ -72,7 +72,7 @@ std::pair<VoxelMap::Ptr, small_gicp::GaussianVoxelMap::Ptr> makeNodeMaps(double 
     auto leaf = lidar_utils::makeVoxelMap(kLeafVoxel, 0.0);
     leaf->insert(*cloud, Eigen::Isometry3d::Identity());
 
-    auto src = lidar_utils::extractSourceCloud(*leaf, kKnn, 1);
+    auto src = lidar_utils::extractSourceCloud(*leaf, kKnn);
     auto gicp = lidar_utils::buildGicpMap(*src, kGicpCell);
     return {leaf, gicp};
 }
@@ -107,7 +107,7 @@ TEST(Serialization, RoundTrip) {
     std::remove(path.c_str());
     ASSERT_TRUE(saveToFile(path, graph));
 
-    SlamGraph::Ptr loaded = loadFromFile(path, kLeafVoxel, kGicpCell, kCoarseCell, kKnn, 1);
+    SlamGraph::Ptr loaded = loadFromFile(path, kLeafVoxel, kGicpCell, kCoarseCell, kKnn);
     ASSERT_NE(loaded, nullptr);
 
     EXPECT_EQ(loaded->nodeCount(), 3u);

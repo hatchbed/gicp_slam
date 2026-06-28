@@ -33,11 +33,12 @@
 
 #include <small_gicp/ann/kdtree.hpp>
 #include <small_gicp/ann/kdtree_tbb.hpp>
+#include <small_gicp/factors/gicp_factor.hpp>
+#include <small_gicp/registration/registration.hpp>
 #include <small_gicp/registration/registration_helper.hpp>
+#include <small_gicp/registration/reduction_tbb.hpp>
 #include <small_gicp/ros/ros2.hpp>
-#include <small_gicp/util/downsampling.hpp>
 #include <small_gicp/util/downsampling_tbb.hpp>
-#include <small_gicp/util/normal_estimation.hpp>
 #include <small_gicp/util/normal_estimation_tbb.hpp>
 
 namespace gicp_slam {
@@ -68,8 +69,7 @@ VoxelMap::Ptr makeVoxelMap(double leaf_size, double min_sq_dist_in_cell) {
 
 small_gicp::PointCloud::Ptr extractSourceCloud(
     const VoxelMap& lvm,
-    int num_neighbors,
-    int num_threads) {
+    int num_neighbors) {
 
     auto cloud = std::make_shared<small_gicp::PointCloud>();
 
@@ -92,17 +92,9 @@ small_gicp::PointCloud::Ptr extractSourceCloud(
         }
     }
 
-    // Estimate per-point normals and covariances via KNN.
-    // The resulting cloud is suitable as a GICP source and as input to
-    // buildGicpMap (which needs covariances from the source cloud).
-    if (num_threads > 1) {
-        small_gicp::KdTree<small_gicp::PointCloud> kdtree(
-            cloud, small_gicp::KdTreeBuilderTBB());
-        small_gicp::estimate_normals_covariances_tbb(*cloud, kdtree, num_neighbors);
-    } else {
-        small_gicp::KdTree<small_gicp::PointCloud> kdtree(cloud);
-        small_gicp::estimate_normals_covariances(*cloud, kdtree, num_neighbors);
-    }
+    small_gicp::KdTree<small_gicp::PointCloud> kdtree(
+        cloud, small_gicp::KdTreeBuilderTBB());
+    small_gicp::estimate_normals_covariances_tbb(*cloud, kdtree, num_neighbors);
 
     return cloud;
 }
@@ -110,8 +102,7 @@ small_gicp::PointCloud::Ptr extractSourceCloud(
 small_gicp::PointCloud::Ptr preprocessCloud(
     const small_gicp::PointCloud& cloud,
     int num_neighbors,
-    double cov_floor,
-    int num_threads) {
+    double cov_floor) {
 
     auto out = std::make_shared<small_gicp::PointCloud>();
     if (cloud.empty()) {
@@ -135,14 +126,9 @@ small_gicp::PointCloud::Ptr preprocessCloud(
         return out;
     }
 
-    if (num_threads > 1) {
-        small_gicp::KdTree<small_gicp::PointCloud> kdtree(
-            out, small_gicp::KdTreeBuilderTBB());
-        small_gicp::estimate_normals_covariances_tbb(*out, kdtree, num_neighbors);
-    } else {
-        small_gicp::KdTree<small_gicp::PointCloud> kdtree(out);
-        small_gicp::estimate_normals_covariances(*out, kdtree, num_neighbors);
-    }
+    small_gicp::KdTree<small_gicp::PointCloud> kdtree(
+        out, small_gicp::KdTreeBuilderTBB());
+    small_gicp::estimate_normals_covariances_tbb(*out, kdtree, num_neighbors);
 
     return out;
 }
@@ -164,14 +150,10 @@ small_gicp::GaussianVoxelMap::Ptr buildAnchorMap(
     const small_gicp::PointCloud& cloud,
     double anchor_voxel_size,
     int anchor_knn,
-    double anchor_cell_size,
-    int num_threads) {
+    double anchor_cell_size) {
 
-    auto downsampled = (num_threads > 1)
-        ? small_gicp::voxelgrid_sampling_tbb(cloud, anchor_voxel_size)
-        : small_gicp::voxelgrid_sampling(cloud, anchor_voxel_size);
-
-    auto preprocessed = preprocessCloud(*downsampled, anchor_knn, 0.0, num_threads);
+    auto downsampled = small_gicp::voxelgrid_sampling_tbb(cloud, anchor_voxel_size);
+    auto preprocessed = preprocessCloud(*downsampled, anchor_knn, 0.0);
     return buildGicpMap(*preprocessed, anchor_cell_size);
 }
 
@@ -201,7 +183,14 @@ RegistrationResult registerRaw(
     const Eigen::Isometry3d& init_T,
     const small_gicp::RegistrationSetting& setting) {
 
-    const auto r = small_gicp::align(target, source, init_T, setting);
+    small_gicp::Registration<small_gicp::GICPFactor, small_gicp::ParallelReductionTBB> registration;
+    registration.rejector.max_dist_sq =
+        setting.max_correspondence_distance * setting.max_correspondence_distance;
+    registration.criteria.rotation_eps    = setting.rotation_eps;
+    registration.criteria.translation_eps = setting.translation_eps;
+    registration.optimizer.max_iterations = setting.max_iterations;
+    registration.optimizer.verbose        = setting.verbose;
+    const auto r = registration.align(target, source, target, init_T);
 
     RegistrationResult out;
     out.T_target_source = r.T_target_source;

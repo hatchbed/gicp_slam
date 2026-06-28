@@ -53,7 +53,7 @@ small_gicp::PointCloud::Ptr makeGridCloud(double half_size, double spacing) {
         }
     }
     // num_neighbors=0: fill covariances with floor * I (avoids KNN for speed).
-    return lidar_utils::preprocessCloud(*raw, 0, 0.01, 1);
+    return lidar_utils::preprocessCloud(*raw, 0, 0.01);
 }
 
 small_gicp::RegistrationSetting makeVgicpSetting(double corr_dist, int max_iter) {

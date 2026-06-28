@@ -66,8 +66,7 @@ VoxelMap::Ptr makeVoxelMap(double leaf_size, double min_sq_dist_in_cell);
 // or as a GICP source). Returns a PointCloud in the same frame as the voxelmap.
 small_gicp::PointCloud::Ptr extractSourceCloud(
     const VoxelMap& lvm,
-    int num_neighbors = 10,
-    int num_threads = 4);
+    int num_neighbors = 10);
 
 // ---------------------------------------------------------------------------
 // GICP target map (Structure 2)
@@ -86,8 +85,7 @@ small_gicp::GaussianVoxelMap::Ptr buildAnchorMap(
     const small_gicp::PointCloud& cloud,
     double anchor_voxel_size,
     int anchor_knn,
-    double anchor_cell_size,
-    int num_threads);
+    double anchor_cell_size);
 
 // ---------------------------------------------------------------------------
 // Registration
@@ -99,8 +97,7 @@ small_gicp::GaussianVoxelMap::Ptr buildAnchorMap(
 small_gicp::PointCloud::Ptr preprocessCloud(
     const small_gicp::PointCloud& cloud,
     int num_neighbors = 10,
-    double cov_floor = 0.01,
-    int num_threads = 4);
+    double cov_floor = 0.01);
 
 // Register source against a GaussianVoxelMap target using VGICP.
 // init_T: initial guess for T_target_source.

@@ -44,8 +44,7 @@ SlamGraph::Ptr loadFromFile(
     double slam_map_voxel_size,
     double slam_map_cell_size,
     double lc_coarse_cell_size,
-    int slam_map_knn,
-    int num_threads = 4);
+    int slam_map_knn);
 
 // Serialize the connected subgraph to an HDF5 file. Only nodes reachable from
 // loaded nodes via real (non-provisional) edges are included; temporary nodes

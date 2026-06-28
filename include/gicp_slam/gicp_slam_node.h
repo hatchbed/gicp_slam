@@ -56,6 +56,7 @@
 #include <sensor_msgs/msg/point_cloud2.hpp>
 #include <small_gicp/ann/gaussian_voxelmap.hpp>
 #include <small_gicp/points/point_cloud.hpp>
+#include <tbb/global_control.h>
 #include <std_msgs/msg/bool.hpp>
 #include <std_srvs/srv/set_bool.hpp>
 #include <std_srvs/srv/trigger.hpp>
@@ -470,6 +471,10 @@ private:
     // (older live-node aggregate). Constructed in onInit() after params are
     // declared. Declared after odom_ so it is destroyed before shared state.
     std::unique_ptr<BevRelocalizer> bev_reloc_;
+
+    // Process-wide TBB thread count cap. Constructed in onInit() after params are
+    // declared; destroyed in the destructor, releasing the cap.
+    std::unique_ptr<tbb::global_control> tbb_thread_cap_;
 
     // Ground-truth pose buffer (diagnostics only). Written by onGroundTruth on
     // the executor thread, read by the odom worker, so guarded by gt_mutex_.

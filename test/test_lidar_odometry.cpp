@@ -215,7 +215,7 @@ sensor_msgs::msg::PointCloud2 makeCornerCloud() {
 class LidarOdometryScanTest : public LidarOdometryTest {
 protected:
     void SetUp() override {
-        cfg_.odom.num_threads = 1;  // deterministic, serial preprocessing
+        cfg_.general.compute_threads = 1;  // deterministic, serial preprocessing
         build();
         feedTwist(0.0, 0, 0, 0, 0, 0, 0);  // establish DR frame
         cloud_ = makeCornerCloud();

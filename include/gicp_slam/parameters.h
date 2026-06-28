@@ -62,6 +62,7 @@ public:
         double      node_travel_angle        = 0.5;
         double      tf_publish_rate          = 10.0;
         bool        leaf_require_registration = true;
+        int         compute_threads          = 4;
     };
 
     // Odometry: thread count, anchor/frame preprocessing, GICP settings,
@@ -74,7 +75,6 @@ public:
         double      coarse_cell_size        = 2.0;
         double      coarse_corr_dist        = 3.0;
         int         coarse_max_iter         = 15;
-        int         num_threads             = 4;
         double      pose_buffer_max_age     = 30.0;
         double      anchor_cell_size        = 0.3;
         double      anchor_voxel_size       = 0.1;

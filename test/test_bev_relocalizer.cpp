@@ -80,7 +80,7 @@ TEST(BevRelocalizer, GenerateCandidates_EmptyRefBev) {
     BevRelocalizer eng(makeConfig(), rclcpp::get_logger("test"));
     BevImage empty_bev;
     small_gicp::PointCloud cloud;
-    auto result = eng.generateCandidates(empty_bev, {}, {}, cloud, 1);
+    auto result = eng.generateCandidates(empty_bev, {}, {}, cloud);
     EXPECT_TRUE(result.candidates.empty());
 }
 
@@ -90,7 +90,7 @@ TEST(BevRelocalizer, GenerateCandidates_EmptyRefNodes) {
     BevRelocalizer eng(makeConfig(), rclcpp::get_logger("test"));
     const BevImage& ref_bev = eng.buildReferenceBev({}, 0);  // empty image
     small_gicp::PointCloud cloud;
-    auto result = eng.generateCandidates(ref_bev, {}, {}, cloud, 1);
+    auto result = eng.generateCandidates(ref_bev, {}, {}, cloud);
     EXPECT_TRUE(result.candidates.empty());
 }
 

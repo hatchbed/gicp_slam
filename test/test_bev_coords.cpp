@@ -109,10 +109,10 @@ TEST(BevCoords, NccSelfMatchLocalizesOrigin) {
     node.leaf_map = leaf_map;
 
     std::vector<const MapNode*> loaded = {&node};
-    const BevImage aggregate = buildAggregateBevImage(loaded, params, 1);
+    const BevImage aggregate = buildAggregateBevImage(loaded, params);
     ASSERT_FALSE(aggregate.image.empty());
 
-    auto query_cloud = lidar_utils::extractSourceCloud(*leaf_map, 1, 1);
+    auto query_cloud = lidar_utils::extractSourceCloud(*leaf_map, 1);
     const cv::Mat query = buildQueryBevImage(*query_cloud, params);
     ASSERT_FALSE(query.empty());
     ASSERT_LT(query.cols, aggregate.image.cols);

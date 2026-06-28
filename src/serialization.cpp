@@ -49,8 +49,7 @@ SlamGraph::Ptr loadFromFile(
     double slam_map_voxel_size,
     double slam_map_cell_size,
     double lc_coarse_cell_size,
-    int slam_map_knn,
-    int num_threads) {
+    int slam_map_knn) {
     try {
         H5::Exception::dontPrint();
         H5::H5File file(path, H5F_ACC_RDONLY);
@@ -137,7 +136,7 @@ SlamGraph::Ptr loadFromFile(
                 small_gicp::GaussianVoxelMap::Ptr coarse_gicp_map;
                 if (num_points > 0) {
                     auto src = lidar_utils::extractSourceCloud(
-                        *leaf_map, slam_map_knn, num_threads);
+                        *leaf_map, slam_map_knn);
                     gicp_map       = lidar_utils::buildGicpMap(*src, slam_map_cell_size);
                     coarse_gicp_map = lidar_utils::buildGicpMap(*src, lc_coarse_cell_size);
                 }

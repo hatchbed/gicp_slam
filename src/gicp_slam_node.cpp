@@ -91,6 +91,9 @@ void GicpSlamNode::onInit() {
     // The odometry engine owns the dead-reckoning state and its pose buffer; it
     // sizes the buffer from cfg_.odom.pose_buffer_max_age_, so it must be built
     // after the parameters are declared and before the twist subscription.
+    tbb_thread_cap_ = std::make_unique<tbb::global_control>(
+        tbb::global_control::max_allowed_parallelism, cfg_.general.compute_threads);
+
     odom_ = std::make_unique<LidarOdometry>(cfg_, diag_log_, get_logger(), get_clock());
 
     {
@@ -130,8 +133,7 @@ void GicpSlamNode::onInit() {
     // against incoming scans;
     auto loaded_graph = loadFromFile(cfg_.general.map_path,
                                      cfg_.slam.map_voxel_size, cfg_.slam.map_cell_size,
-                                     cfg_.slam.lc_coarse_cell_size, cfg_.slam.map_knn,
-                                     cfg_.odom.num_threads);
+                                     cfg_.slam.lc_coarse_cell_size, cfg_.slam.map_knn);
     if (loaded_graph) {
         graph_ = loaded_graph;
         HB_INFO(this, "Loaded prior map from {} ({} nodes).", cfg_.general.map_path,
@@ -287,10 +289,6 @@ void GicpSlamNode::applyBackgroundScheduling(const char* name, int nice_level) {
     }
 }
 
-// ---------------------------------------------------------------------------
-// Twist callback -- dead-reckoning integrator
-// ---------------------------------------------------------------------------
-
 void GicpSlamNode::onTwist(
     const geometry_msgs::msg::TwistWithCovarianceStamped::ConstSharedPtr& msg)
 {
@@ -300,35 +298,12 @@ void GicpSlamNode::onTwist(
     odom_->handleTwist(*msg);
 }
 
-// ---------------------------------------------------------------------------
-// Phase 0 instrumentation
-// ---------------------------------------------------------------------------
-
 void GicpSlamNode::onGroundTruth(const nav_msgs::msg::Odometry::ConstSharedPtr& msg) {
     Eigen::Isometry3d pose;
     tf2::fromMsg(msg->pose.pose, pose);
     std::lock_guard<std::mutex> lk(gt_mutex_);
     gt_buffer_.push(rclcpp::Time(msg->header.stamp), pose);
 }
-
-void GicpSlamNode::reportPipelineHealthIfDue() {
-    // Snapshot the two cross-thread counters under their respective locks before
-    // delegating to DiagnosticsLog, which holds no mutexes itself.
-    size_t twists_snap;
-    double twist_gap_max_snap;
-    odom_->snapshotTwistDiag(twists_snap, twist_gap_max_snap);
-    size_t scan_drops_snap;
-    {
-        std::lock_guard<std::mutex> odom_lock(odom_mutex_);
-        scan_drops_snap      = diag_log_.scan_drops;
-        diag_log_.scan_drops = 0;
-    }
-    diag_log_.reportIfDue(get_logger(), twists_snap, twist_gap_max_snap, scan_drops_snap);
-}
-
-// ---------------------------------------------------------------------------
-// Point cloud callback
-// ---------------------------------------------------------------------------
 
 void GicpSlamNode::onPointCloud(
     const sensor_msgs::msg::PointCloud2::ConstSharedPtr& msg)
@@ -346,6 +321,21 @@ void GicpSlamNode::onPointCloud(
         pending_scan_ = msg;
     }
     odom_cv_.notify_one();
+}
+
+void GicpSlamNode::reportPipelineHealthIfDue() {
+    // Snapshot the two cross-thread counters under their respective locks before
+    // delegating to DiagnosticsLog, which holds no mutexes itself.
+    size_t twists_snap;
+    double twist_gap_max_snap;
+    odom_->snapshotTwistDiag(twists_snap, twist_gap_max_snap);
+    size_t scan_drops_snap;
+    {
+        std::lock_guard<std::mutex> odom_lock(odom_mutex_);
+        scan_drops_snap      = diag_log_.scan_drops;
+        diag_log_.scan_drops = 0;
+    }
+    diag_log_.reportIfDue(get_logger(), twists_snap, twist_gap_max_snap, scan_drops_snap);
 }
 
 // ---------------------------------------------------------------------------
@@ -543,7 +533,7 @@ void GicpSlamNode::writeNode(NodeCreateRequest& req) {
     // Build source cloud and GICP maps outside the lock (CPU-intensive).
     profile_scope("extract_source");
     auto source_cloud = lidar_utils::extractSourceCloud(
-        *req.leaf_map, cfg_.slam.map_knn, cfg_.odom.num_threads);
+        *req.leaf_map, cfg_.slam.map_knn);
 
     profile_scope("build_gicp_map");
     auto gicp_map = lidar_utils::buildGicpMap(*source_cloud, cfg_.slam.map_cell_size);
@@ -661,10 +651,6 @@ void GicpSlamNode::writeNode(NodeCreateRequest& req) {
     HB_INFO(this, "Node {} write profile:{}", new_id, profile::get());
 }
 
-// ---------------------------------------------------------------------------
-// writeNode() helpers
-// ---------------------------------------------------------------------------
-
 GicpSlamNode::OdomEdgeDiag GicpSlamNode::createOdomEdge(
     uint64_t new_id, uint64_t prev_id, bool has_prev,
     const Eigen::Isometry3d& prev_anchor_odom, const NodeCreateRequest& req) {
@@ -779,8 +765,7 @@ void GicpSlamNode::createStartupProvisionalNode(
         cfg_.slam.map_voxel_size, cfg_.slam.frame_voxel_size * cfg_.slam.frame_voxel_size);
     own_leaf_map->insert(*slam_frame, Eigen::Isometry3d::Identity());
 
-    auto source_cloud = lidar_utils::extractSourceCloud(*own_leaf_map, cfg_.slam.map_knn,
-                                                           cfg_.odom.num_threads);
+    auto source_cloud = lidar_utils::extractSourceCloud(*own_leaf_map, cfg_.slam.map_knn);
     auto gicp_map = lidar_utils::buildGicpMap(*source_cloud, cfg_.slam.map_cell_size);
     auto coarse_gicp_map = lidar_utils::buildGicpMap(*source_cloud, cfg_.slam.lc_coarse_cell_size);
 
@@ -938,10 +923,6 @@ void GicpSlamNode::lcThreadFunc() {
     }
 }
 
-// ---------------------------------------------------------------------------
-// lcThreadFunc() helper
-// ---------------------------------------------------------------------------
-
 bool GicpSlamNode::runLoopClosureGicp(
     uint64_t new_id, const std::vector<LcCandSnap>& snaps,
     const small_gicp::PointCloud& source, bool& do_publish_heavy) {
@@ -953,13 +934,11 @@ bool GicpSlamNode::runLoopClosureGicp(
     coarse_setting.type = small_gicp::RegistrationSetting::VGICP;
     coarse_setting.max_correspondence_distance = cfg_.slam.lc_coarse_corr_dist;
     coarse_setting.max_iterations              = cfg_.slam.lc_coarse_max_iter;
-    coarse_setting.num_threads                 = cfg_.odom.num_threads;
 
     small_gicp::RegistrationSetting fine_setting;
     fine_setting.type = small_gicp::RegistrationSetting::VGICP;
     fine_setting.max_correspondence_distance = cfg_.odom.gicp_max_correspondence;
     fine_setting.max_iterations              = cfg_.odom.gicp_max_iterations;
-    fine_setting.num_threads                 = cfg_.odom.num_threads;
 
     bool any_edge_added = false;
     for (const auto& snap : snaps) {
@@ -1037,7 +1016,7 @@ void GicpSlamNode::initThreadFunc() {
         }
     }
     const BevImage& init_ref_bev =
-        bev_reloc_->buildReferenceBev(loaded_nodes_for_bev, 0, cfg_.odom.num_threads);
+        bev_reloc_->buildReferenceBev(loaded_nodes_for_bev, 0);
 
     if (init_ref_bev.image.empty()) {
         // No loaded map (or no loaded clouds): there is nothing to globally
@@ -1057,7 +1036,7 @@ void GicpSlamNode::initThreadFunc() {
     if (cfg_.init.bev_eval_enabled) {
         evaluateBevLocalization(
             loaded_nodes_for_bev, init_ref_bev, cfg_.init.bev,
-            cfg_.init.top_m_gicp, cfg_.odom.num_threads);
+            cfg_.init.top_m_gicp);
 
         BevGicpEvalSettings gicp_eval;
         gicp_eval.coarse_corr_dist          = cfg_.slam.lc_coarse_corr_dist;
@@ -1070,7 +1049,7 @@ void GicpSlamNode::initThreadFunc() {
         gicp_eval.max_m                     = std::max(cfg_.init.top_m_gicp + 3, 10);
         evaluateBevGicpTopM(
             loaded_nodes_for_bev, init_ref_bev, cfg_.init.bev,
-            gicp_eval, cfg_.odom.num_threads);
+            gicp_eval);
     }
 
     // Persistent state for PARTIAL transition logging (carried across iterations).
@@ -1165,12 +1144,15 @@ void GicpSlamNode::initThreadFunc() {
         const std::unordered_set<uint64_t> live_set(
             current_live_ids.begin(), current_live_ids.end());
         for (auto it = cloud_cache.begin(); it != cloud_cache.end();) {
-            if (live_set.count(it->first)) ++it;
-            else it = cloud_cache.erase(it);
+            if (live_set.count(it->first)) {
+                ++it;
+            } else {
+                it = cloud_cache.erase(it);
+            }
         }
         for (auto& [k_id, leaf] : pending_leaves) {
             cloud_cache[k_id] =
-                lidar_utils::extractSourceCloud(*leaf, 1, cfg_.odom.num_threads);
+                lidar_utils::extractSourceCloud(*leaf, 1);
         }
 
         // 5. Re-score all hypotheses using all live nodes.
@@ -1184,8 +1166,12 @@ void GicpSlamNode::initThreadFunc() {
         // between equally-scored placements on successive re-scores. Exact float
         // comparison preserves a valid strict-weak ordering for std::sort.
         std::sort(hypotheses_.begin(), hypotheses_.end(), [](const auto& a, const auto& b) {
-            if (a.aggregate_score != b.aggregate_score) return a.aggregate_score > b.aggregate_score;
-            if (a.supporters != b.supporters) return a.supporters > b.supporters;
+            if (a.aggregate_score != b.aggregate_score) {
+                return a.aggregate_score > b.aggregate_score;
+            }
+            if (a.supporters != b.supporters) {
+                return a.supporters > b.supporters;
+            }
             return a.seed_inlier_percent > b.seed_inlier_percent;
         });
 
@@ -1211,7 +1197,7 @@ void GicpSlamNode::initThreadFunc() {
                     }
                     if (!leaf_map) continue;
                     auto cloud = lidar_utils::extractSourceCloud(
-                        *leaf_map, cfg_.slam.map_knn, cfg_.odom.num_threads);
+                        *leaf_map, cfg_.slam.map_knn);
                     if (!cloud) continue;
                     {
                         std::lock_guard<std::mutex> g(lc_mutex_);
@@ -1249,10 +1235,6 @@ void GicpSlamNode::initThreadFunc() {
     runRecoverySweep();
 }
 
-// ---------------------------------------------------------------------------
-// initThreadFunc() helpers
-// ---------------------------------------------------------------------------
-
 void GicpSlamNode::runBevGicpHypotheses(uint64_t live_id,
     const small_gicp::PointCloud& live_cloud,
     const BevImage& ref_bev,
@@ -1261,7 +1243,7 @@ void GicpSlamNode::runBevGicpHypotheses(uint64_t live_id,
     // BEV-NCC + top-M GICP via engine. No allowed_ref_ids filter for init
     // (all loaded nodes are valid targets).
     auto result = bev_reloc_->generateCandidates(
-        ref_bev, ref_nodes, {}, live_cloud, cfg_.odom.num_threads);
+        ref_bev, ref_nodes, {}, live_cloud);
 
     HB_DEBUG(this, "  BEV NCC produced {} candidates, {} passed GICP for node {}.",
              result.debug.matches.size(), result.candidates.size(), live_id);
@@ -1351,10 +1333,6 @@ void GicpSlamNode::rescoreHypotheses(
                  hyp.supporters, hyp.contradictors, score.neutral, live_ids.size());
     }
 }
-
-// ---------------------------------------------------------------------------
-// initThreadFunc() decision helpers
-// ---------------------------------------------------------------------------
 
 GicpSlamNode::FoundResult GicpSlamNode::applyFoundTransition(
     const InitHypothesis& best, float score_best, float gap, size_t num_live_ids) {
@@ -1659,15 +1637,15 @@ GicpSlamNode::RecoveryOutcome GicpSlamNode::recoveryStep(uint64_t query_id) {
     // and its multi-threaded primitives (extraction, BEV rasterization, GICP) would
     // otherwise spawn normal-priority worker pools that oversubscribe the CPU and
     // starve the latency-critical odom worker.
-    const int kRecoveryThreads = 1;
+
 
     // Extract point clouds outside graph_mutex_ (leaf maps are immutable after node
     // creation and kept alive by the aliased shared_ptrs above).
     query_cloud = lidar_utils::extractSourceCloud(
-        *query_leaf, cfg_.slam.map_knn, kRecoveryThreads);
+        *query_leaf, cfg_.slam.map_knn);
     if (!query_cloud || query_cloud->empty()) return Outcome::kGated;
     for (auto& cs : cluster_snaps) {
-        cs.cloud = lidar_utils::extractSourceCloud(*cs.leaf, cfg_.slam.map_knn, kRecoveryThreads);
+        cs.cloud = lidar_utils::extractSourceCloud(*cs.leaf, cfg_.slam.map_knn);
     }
     cluster_snaps.erase(
         std::remove_if(cluster_snaps.begin(), cluster_snaps.end(),
@@ -1727,10 +1705,6 @@ GicpSlamNode::RecoveryOutcome GicpSlamNode::recoveryStep(uint64_t query_id) {
     return Outcome::kAttempted;
 }
 
-// ---------------------------------------------------------------------------
-// recoveryStep() helper
-// ---------------------------------------------------------------------------
-
 GicpSlamNode::RecoveryGicpResult GicpSlamNode::runRecoveryGicp(
     uint64_t query_id,
     const std::vector<MapNode>& ref_nodes_bev,
@@ -1746,7 +1720,7 @@ GicpSlamNode::RecoveryGicpResult GicpSlamNode::runRecoveryGicp(
     std::vector<const MapNode*> ref_ptrs;
     ref_ptrs.reserve(ref_nodes_bev.size());
     for (const auto& n : ref_nodes_bev) ref_ptrs.push_back(&n);
-    const BevImage& ref_bev = bev_reloc_->buildReferenceBev(ref_ptrs, pose_gen, /*threads=*/1);
+    const BevImage& ref_bev = bev_reloc_->buildReferenceBev(ref_ptrs, pose_gen);
     if (ref_bev.image.empty()) {
         out.valid = false;
         return out;
@@ -1756,7 +1730,7 @@ GicpSlamNode::RecoveryGicpResult GicpSlamNode::runRecoveryGicp(
 
     // Run BEV-NCC + top-M GICP via the engine (single-threaded; see recoveryStep).
     auto eng = bev_reloc_->generateCandidates(
-        ref_bev, ref_nodes, distant_refs, query_cloud, /*num_threads=*/1);
+        ref_bev, ref_nodes, distant_refs, query_cloud);
     publishBevDebug(eng.debug, now());
 
     out.ncc_ambiguous = cfg_.reloc.ncc_margin > 0.0 &&

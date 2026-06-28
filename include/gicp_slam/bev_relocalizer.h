@@ -108,8 +108,7 @@ public:
     // For recovery: call each sweep iteration with older live nodes + current graph gen.
     const BevImage& buildReferenceBev(
         const std::vector<const MapNode*>& nodes,
-        uint64_t pose_gen,
-        int num_threads = 1);
+        uint64_t pose_gen);
 
     // BEV-NCC + top-M GICP candidate generation. Caller holds no lock.
     //   ref_bev:          aggregate BEV of the reference node set.
@@ -117,15 +116,13 @@ public:
     //   allowed_ref_ids:  if non-empty, accept a candidate only when its nearest ref
     //                     node ID is in this set (used by recovery for distant-ref filter).
     //   query_cloud:      preprocessed query point cloud in node-local frame.
-    //   num_threads:      GICP thread count (cfg_.odom.num_threads_ for init, 1 for recovery).
     // Returns all candidates that pass the GICP inlier gate. Caller applies any
     // additional gates (e.g. loopClosureCorrectionOk for recovery).
     Result generateCandidates(
         const BevImage& ref_bev,
         const std::vector<RefNode>& ref_nodes,
         const std::unordered_set<uint64_t>& allowed_ref_ids,
-        const small_gicp::PointCloud& query_cloud,
-        int num_threads) const;
+        const small_gicp::PointCloud& query_cloud) const;
 
     // Score a hypothesis by checking how well neighboring live-node scans overlap
     // with the nearest loaded reference node under the proposed transform.
@@ -167,7 +164,6 @@ private:
 
     // Build VGICP coarse and fine RegistrationSettings from cfg_.
     void makeGicpSettings(
-        int num_threads,
         small_gicp::RegistrationSetting& coarse,
         small_gicp::RegistrationSetting& fine) const;
 };

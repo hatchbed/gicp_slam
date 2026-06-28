@@ -39,7 +39,6 @@
 #include <hatchbed_common/logging/message_formatting.h>
 #include <hatchbed_common/pointcloud/point_cloud2_util.hpp>
 #include <hatchbed_common/simple_profiler.h>
-#include <small_gicp/util/downsampling.hpp>
 #include <small_gicp/util/downsampling_tbb.hpp>
 #include <tf2_eigen/tf2_eigen.hpp>
 
@@ -520,9 +519,8 @@ ScanOutcome LidarOdometry::processScan(
     // point density per cell, preserving per-cell capacity for multi-frame accumulation.
     if (!cfg_.general.leaf_require_registration || last_scan_registered_) {
         profile_scope("slam_downsample");
-        auto slam_frame = (cfg_.odom.num_threads > 1)
-            ? small_gicp::voxelgrid_sampling_tbb(*cloud_base, cfg_.slam.frame_voxel_size)
-            : small_gicp::voxelgrid_sampling(*cloud_base, cfg_.slam.frame_voxel_size);
+        auto slam_frame = small_gicp::voxelgrid_sampling_tbb(
+            *cloud_base, cfg_.slam.frame_voxel_size);
 
         profile_scope("slam_insert");
         current_leaf_map_->insert(*slam_frame, T_odom_anchor_.inverse() * last_lidar_odom_pose_);
@@ -667,14 +665,13 @@ bool LidarOdometry::processLidarOdometry(
 
     profile_scope("odom_downsample");
     if (cfg_.odom.frame_voxel_size > 0.0) {
-        source_cloud = (cfg_.odom.num_threads > 1)
-            ? small_gicp::voxelgrid_sampling_tbb(*cloud_base, cfg_.odom.frame_voxel_size)
-            : small_gicp::voxelgrid_sampling(*cloud_base, cfg_.odom.frame_voxel_size);
+        source_cloud = small_gicp::voxelgrid_sampling_tbb(
+            *cloud_base, cfg_.odom.frame_voxel_size);
     }
 
     profile_scope("odom_preprocess");
     auto preprocessed = lidar_utils::preprocessCloud(
-        *source_cloud, cfg_.odom.frame_knn, cfg_.odom.frame_cov_floor, cfg_.odom.num_threads);
+        *source_cloud, cfg_.odom.frame_knn, cfg_.odom.frame_cov_floor);
     if (preprocessed->empty()) {
         return false;
     }
@@ -703,7 +700,6 @@ bool LidarOdometry::processLidarOdometry(
     setting.type = small_gicp::RegistrationSetting::VGICP;
     setting.max_correspondence_distance = cfg_.odom.gicp_max_correspondence;
     setting.max_iterations = cfg_.odom.max_iter;
-    setting.num_threads = cfg_.odom.num_threads;
 
     const auto t_gicp0 = std::chrono::steady_clock::now();
     RegistrationResult gicp = lidar_utils::registerRaw(
@@ -723,7 +719,6 @@ bool LidarOdometry::processLidarOdometry(
         coarse_setting.type = small_gicp::RegistrationSetting::VGICP;
         coarse_setting.max_correspondence_distance = cfg_.odom.coarse_corr_dist;
         coarse_setting.max_iterations = cfg_.odom.coarse_max_iter;
-        coarse_setting.num_threads = cfg_.odom.num_threads;
 
         const auto t_fb0 = std::chrono::steady_clock::now();
         const auto coarse = lidar_utils::registerRaw(
@@ -884,9 +879,8 @@ void LidarOdometry::buildAnchorMap(const small_gicp::PointCloud& cloud_base,
                                    const Eigen::Isometry3d& T_place)
 {
     profile_scope("anchor_downsample");
-    auto downsampled = (cfg_.odom.num_threads > 1)
-        ? small_gicp::voxelgrid_sampling_tbb(cloud_base, cfg_.odom.anchor_voxel_size)
-        : small_gicp::voxelgrid_sampling(cloud_base, cfg_.odom.anchor_voxel_size);
+    auto downsampled = small_gicp::voxelgrid_sampling_tbb(
+        cloud_base, cfg_.odom.anchor_voxel_size);
 
     // Place the frame within the anchor frame (Identity at reset; the current
     // anchor-relative pose for an in-place refresh). Covariances are estimated after
@@ -899,7 +893,7 @@ void LidarOdometry::buildAnchorMap(const small_gicp::PointCloud& cloud_base,
 
     profile_scope("anchor_preprocess");
     auto preprocessed = lidar_utils::preprocessCloud(
-        *downsampled, cfg_.odom.anchor_knn, 0.0, cfg_.odom.num_threads);
+        *downsampled, cfg_.odom.anchor_knn, 0.0);
 
     profile_scope("anchor_build_map");
     anchor_gicp_map_ = lidar_utils::buildGicpMap(*preprocessed, cfg_.odom.anchor_cell_size);
@@ -979,9 +973,8 @@ small_gicp::PointCloud::Ptr LidarOdometry::resetAnchor(
     small_gicp::PointCloud::Ptr slam_frame;
     {
         profile_scope("slam_seed");
-        slam_frame = (cfg_.odom.num_threads > 1)
-            ? small_gicp::voxelgrid_sampling_tbb(*cloud_base, cfg_.slam.frame_voxel_size)
-            : small_gicp::voxelgrid_sampling(*cloud_base, cfg_.slam.frame_voxel_size);
+        slam_frame = small_gicp::voxelgrid_sampling_tbb(
+            *cloud_base, cfg_.slam.frame_voxel_size);
         current_leaf_map_->insert(*slam_frame, Eigen::Isometry3d::Identity());
     }
 

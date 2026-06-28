@@ -45,8 +45,7 @@ BevRelocalizer::BevRelocalizer(const Config& cfg, rclcpp::Logger logger)
 
 const BevImage& BevRelocalizer::buildReferenceBev(
     const std::vector<const MapNode*>& nodes,
-    uint64_t pose_gen,
-    int num_threads) {
+    uint64_t pose_gen) {
     std::vector<uint64_t> ids;
     ids.reserve(nodes.size());
     for (const auto* n : nodes) ids.push_back(n->id);
@@ -55,7 +54,7 @@ const BevImage& BevRelocalizer::buildReferenceBev(
     if (pose_gen == cached_gen_ && ids == cached_ids_ && !cached_bev_.image.empty()) {
         return cached_bev_;
     }
-    cached_bev_  = buildAggregateBevImage(nodes, cfg_.bev, num_threads);
+    cached_bev_  = buildAggregateBevImage(nodes, cfg_.bev);
     cached_gen_  = pose_gen;
     cached_ids_  = std::move(ids);
     return cached_bev_;
@@ -65,8 +64,7 @@ BevRelocalizer::Result BevRelocalizer::generateCandidates(
     const BevImage& ref_bev,
     const std::vector<RefNode>& ref_nodes,
     const std::unordered_set<uint64_t>& allowed_ref_ids,
-    const small_gicp::PointCloud& query_cloud,
-    int num_threads) const {
+    const small_gicp::PointCloud& query_cloud) const {
     Result out;
 
     if (ref_bev.image.empty() || ref_nodes.empty()) {
@@ -78,7 +76,7 @@ BevRelocalizer::Result BevRelocalizer::generateCandidates(
     const auto& matches = out.debug.matches;
 
     small_gicp::RegistrationSetting coarse_setting, fine_setting;
-    makeGicpSettings(num_threads, coarse_setting, fine_setting);
+    makeGicpSettings(coarse_setting, fine_setting);
 
     const size_t top_m = std::min<size_t>(
         static_cast<size_t>(cfg_.top_m_gicp), matches.size());
@@ -182,7 +180,7 @@ int BevRelocalizer::corroborate(
     if (ref_nodes.empty()) return supporters;
 
     small_gicp::RegistrationSetting coarse_setting, fine_setting;
-    makeGicpSettings(/*num_threads=*/1, coarse_setting, fine_setting);
+    makeGicpSettings(coarse_setting, fine_setting);
 
     for (const auto& [member_pose, cloud] : cluster) {
         if (!cloud) continue;
@@ -222,18 +220,15 @@ const BevRelocalizer::RefNode* BevRelocalizer::nearestRef(
 }
 
 void BevRelocalizer::makeGicpSettings(
-    int num_threads,
     small_gicp::RegistrationSetting& coarse,
     small_gicp::RegistrationSetting& fine) const {
     coarse.type = small_gicp::RegistrationSetting::VGICP;
     coarse.max_correspondence_distance = cfg_.lc_coarse_corr_dist;
     coarse.max_iterations              = cfg_.lc_coarse_max_iter;
-    coarse.num_threads                 = num_threads;
 
     fine.type = small_gicp::RegistrationSetting::VGICP;
     fine.max_correspondence_distance = cfg_.gicp_max_correspondence;
     fine.max_iterations              = cfg_.gicp_max_iterations;
-    fine.num_threads                 = num_threads;
 }
 
 }  // namespace gicp_slam

@@ -76,8 +76,7 @@ struct BevMatchResult {
 // Built once at localization-startup; not stored in the graph or serialized.
 BevImage buildAggregateBevImage(
     const std::vector<const MapNode*>& loaded_nodes,
-    const BevParams& params,
-    int num_threads = 1);
+    const BevParams& params);
 
 // Build the query (live scan) BEV image from a preprocessed node-local cloud.
 // The image is centered on the node origin; extent = params.query_radius in all
@@ -131,8 +130,7 @@ void evaluateBevLocalization(
     const std::vector<const MapNode*>& loaded_nodes,
     const BevImage& aggregate_bev,
     const BevParams& params,
-    int top_m,
-    int num_threads = 1);
+    int top_m);
 
 // Settings for the GICP top-M self-evaluation (Phase 3).
 // All GICP parameters should mirror the values used in initThreadFunc.
@@ -162,7 +160,6 @@ void evaluateBevGicpTopM(
     const std::vector<const MapNode*>& loaded_nodes,
     const BevImage& aggregate_bev,
     const BevParams& bev_params,
-    const BevGicpEvalSettings& settings,
-    int num_threads = 1);
+    const BevGicpEvalSettings& settings);
 
 }  // namespace gicp_slam
