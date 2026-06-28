@@ -51,8 +51,7 @@ void DiagnosticsLog::openCsv(const std::string& path, const rclcpp::Logger& logg
             "num_inliers,inlier_pct,cond,buf_lag_ms,lookup_miss,innov_t,innov_r,"
             "innov_x,innov_y,innov_yaw,dr_delta_t,dr_delta_r,mahal_d2,mahal_thr,passed,"
             "gate_failed,fallback,consec_fail,anchor_reset,anchor_age,anchor_reason,"
-            "gt_valid,gt_dx,gt_dy,gt_dyaw,gt_dist,mo_x,mo_y,mo_yaw,init_state,"
-            "prov_x,prov_y,prov_yaw,lc_rejected,"
+            "mo_x,mo_y,mo_yaw,init_state,prov_x,prov_y,prov_yaw,lc_rejected,"
             "reloc_cands,reloc_attempt,reloc_success,t_odom_cpu_ms,dr_wait_ms\n";
     csv_.flush();
     HB_INFO(logger, "Writing per-scan lidar-odometry diagnostics to {}", path);
@@ -76,8 +75,6 @@ void DiagnosticsLog::writeCsvRow(const rclcpp::Time& stamp, double scan_dt_ms,
          << current.fallback << ',' << current.consec_fail << ','
          << (current.anchor_reset ? 1 : 0) << ','
          << current.anchor_age << ',' << current.anchor_reason << ','
-         << (current.gt_valid ? 1 : 0) << ',' << current.gt_dx << ',' << current.gt_dy << ','
-         << current.gt_dyaw << ',' << current.gt_dist << ','
          << current.mo_x << ',' << current.mo_y << ',' << current.mo_yaw << ','
          << current.init_state << ','
          << current.prov_x << ',' << current.prov_y << ',' << current.prov_yaw << ','

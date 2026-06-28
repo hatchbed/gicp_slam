@@ -373,7 +373,6 @@ private:
     rclcpp::Subscription<sensor_msgs::msg::PointCloud2>::SharedPtr cloud_sub_;
     rclcpp::Subscription<
         geometry_msgs::msg::TwistWithCovarianceStamped>::SharedPtr twist_sub_;
-    rclcpp::Subscription<nav_msgs::msg::Odometry>::SharedPtr gt_sub_;
 
     rclcpp::Publisher<sensor_msgs::msg::PointCloud2>::SharedPtr map_pub_;
     rclcpp::Publisher<visualization_msgs::msg::MarkerArray>::SharedPtr graph_pub_;
@@ -475,15 +474,6 @@ private:
     // Process-wide TBB thread count cap. Constructed in onInit() after params are
     // declared; destroyed in the destructor, releasing the cap.
     std::unique_ptr<tbb::global_control> tbb_thread_cap_;
-
-    // Ground-truth pose buffer (diagnostics only). Written by onGroundTruth on
-    // the executor thread, read by the odom worker, so guarded by gt_mutex_.
-    // gt_align_ removes the constant offset between the lidar-odom and truth
-    // origins (captured on the first sample) so the logged error is pure drift.
-    std::mutex                               gt_mutex_;
-    hatchbed_common::transforms::PoseBuffer  gt_buffer_;
-    Eigen::Isometry3d                        gt_align_   = Eigen::Isometry3d::Identity();
-    bool                                     gt_aligned_ = false;
 
     // -------------------------------------------------------------------------
     // Odometry worker thread

@@ -110,9 +110,6 @@ void GicpSlamNode::onInit() {
         bev_reloc_ = std::make_unique<BevRelocalizer>(bev_cfg, get_logger());
     }
 
-    // Ground-truth pose buffer (diagnostics only) keeps the same window size.
-    gt_buffer_   = hatchbed_common::transforms::PoseBuffer(cfg_.odom.pose_buffer_max_age);
-
     graph_ = std::make_shared<SlamGraph>(
         cfg_.slam.map_voxel_size, cfg_.slam.map_cell_size, cfg_.general.mode_3d);
     HB_INFO(this, "GICP SLAM initialized in {} mode.", cfg_.general.mode_3d ? "3D" : "2D");
@@ -193,15 +190,6 @@ void GicpSlamNode::onInit() {
     diag_log_.window_start = std::chrono::steady_clock::now();
 
     diag_log_.openCsv(cfg_.general.diagnostic_path, get_logger());
-
-    // Ground-truth subscription is only useful for the drift diagnostic, so it
-    // is created only when the CSV is enabled. Remap "ground_truth" to the sim
-    // ground-truth odometry (e.g. /sim/odom from the Gazebo OdometryPublisher).
-    if (diag_log_.isOpen()) {
-        gt_sub_ = create_subscription<nav_msgs::msg::Odometry>(
-            "ground_truth", rclcpp::SensorDataQoS(),
-            std::bind(&GicpSlamNode::onGroundTruth, this, std::placeholders::_1));
-    }
 
     odom_running_ = true;
     odom_thread_  = std::thread(&GicpSlamNode::odomThreadFunc, this);
@@ -296,13 +284,6 @@ void GicpSlamNode::onTwist(
     // dead-reckoning state and its lock. This callback must stay responsive, and
     // onPointCloud no longer blocks the executor thread.
     odom_->handleTwist(*msg);
-}
-
-void GicpSlamNode::onGroundTruth(const nav_msgs::msg::Odometry::ConstSharedPtr& msg) {
-    Eigen::Isometry3d pose;
-    tf2::fromMsg(msg->pose.pose, pose);
-    std::lock_guard<std::mutex> lk(gt_mutex_);
-    gt_buffer_.push(rclcpp::Time(msg->header.stamp), pose);
 }
 
 void GicpSlamNode::onPointCloud(
@@ -471,28 +452,6 @@ void GicpSlamNode::writeScanDiagnostics(const rclcpp::Time& scan_stamp, double t
     diag_log_.current.reloc_cands   = reloc_cands_count_.load(std::memory_order_relaxed);
     diag_log_.current.reloc_attempt = reloc_attempt_count_.load(std::memory_order_relaxed);
     diag_log_.current.reloc_success = reloc_success_count_.load(std::memory_order_relaxed);
-
-    // Ground-truth drift: compare the (final) lidar-odom pose against the
-    // time-aligned truth pose. gt_align_ removes the constant offset between
-    // the two origins (captured on the first sample) so this is pure drift.
-    std::optional<Eigen::Isometry3d> gt_opt;
-    {
-        std::lock_guard<std::mutex> gt_lock(gt_mutex_);
-        gt_opt = gt_buffer_.lookup(scan_stamp);
-    }
-    if (gt_opt) {
-        if (!gt_aligned_) {
-            gt_align_   = last_lidar_odom_pose * gt_opt->inverse();
-            gt_aligned_ = true;
-        }
-        const Eigen::Isometry3d gt_in_odom = gt_align_ * (*gt_opt);
-        const Eigen::Isometry3d T_err = gt_in_odom.inverse() * last_lidar_odom_pose;
-        diag_log_.current.gt_valid = true;
-        diag_log_.current.gt_dx    = T_err.translation().x();
-        diag_log_.current.gt_dy    = T_err.translation().y();
-        diag_log_.current.gt_dyaw  = std::atan2(T_err.linear()(1, 0), T_err.linear()(0, 0));
-        diag_log_.current.gt_dist  = T_err.translation().head<2>().norm();
-    }
 
     // Map->odom correction (SLAM/localization layer) and init state. A healthy
     // map->odom drifts slowly; a step here is the localization "fails badly"

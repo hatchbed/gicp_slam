@@ -57,11 +57,6 @@ public:
         double innov_x       = 0.0;    // signed innovation x in base frame [m]
         double innov_y       = 0.0;    // signed innovation y in base frame [m]
         double innov_yaw     = 0.0;    // signed innovation yaw [rad]
-        bool   gt_valid      = false;  // ground-truth pose available at this scan
-        double gt_dx         = 0.0;    // lidar-odom drift vs truth, x [m]
-        double gt_dy         = 0.0;    // lidar-odom drift vs truth, y [m]
-        double gt_dyaw       = 0.0;    // lidar-odom drift vs truth, yaw [rad]
-        double gt_dist       = 0.0;    // lidar-odom drift vs truth, |xy| [m]
         double mo_x          = 0.0;    // map->odom correction translation x [m]
         double mo_y          = 0.0;    // map->odom correction translation y [m]
         double mo_yaw        = 0.0;    // map->odom correction yaw [rad]
