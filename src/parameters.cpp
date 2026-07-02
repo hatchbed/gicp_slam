@@ -140,6 +140,12 @@ void GicpSlamParams::declareOdometryParams(hatchbed_common::ParamHandler& params
                  "On odom quality-gate failure, retry with a coarse-then-fine GICP pass "
                  "before counting the scan as failed (recovers marginal-overlap matches)")
                  .dynamic().declare();
+    params.param(&odom.seam_repair, "odom_seam_repair", true,
+                 "At a failure-triggered anchor reset, register the current scan against "
+                 "the retained last-good frame to recover the drift dead-reckoned over "
+                 "the failure window; corrects the graph odometry edge only (the odom "
+                 "output stays continuous)")
+                 .dynamic().declare();
     params.param(&odom.coarse_cell_size, "odom_coarse_cell_size", 2.0,
                  "Coarse anchor GaussianVoxelMap cell size for the odom fallback [m]")
                  .min(0.1).max(5.0).declare();

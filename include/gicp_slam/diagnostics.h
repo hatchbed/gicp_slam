@@ -73,6 +73,9 @@ public:
         int    fallback      = 0;      // 0 not used, 1 used+failed, 2 used+rescued
         int    consec_fail   = 0;
         bool   anchor_reset  = false;  // this scan triggered a failure-reset
+        int    seam_repair   = 0;      // 0 none, 1 attempted+failed, 2 passed
+        double seam_corr_t   = 0.0;    // repair correction vs DR pose [m]
+        double seam_corr_r   = 0.0;    // repair correction vs DR pose [rad]
         size_t anchor_age    = 0;      // successful regs vs current anchor before this scan
         int    anchor_reason = 0;      // why current anchor was built: 0 startup, 1 node, 2 failure
         size_t n_in          = 0;      // input points (base frame, pre-downsample)

@@ -72,6 +72,7 @@ public:
         int         max_iter                = 10;
         double      gicp_max_correspondence = 1.0;
         bool        two_stage_fallback      = true;
+        bool        seam_repair             = true;
         double      coarse_cell_size        = 2.0;
         double      coarse_corr_dist        = 3.0;
         int         coarse_max_iter         = 15;

@@ -294,6 +294,11 @@ Info6d LidarOdometry::sigmaDr() const {
     return sigma_dr_;
 }
 
+Info6d LidarOdometry::sigmaDrGate() const {
+    std::lock_guard<std::mutex> dr_lock(dr_mutex_);
+    return sigma_dr_gate_;
+}
+
 void LidarOdometry::subtractGateWindow(const Info6d& sigma_dr_gate_snap) {
     // Subtract (rather than zero) under dr_mutex_ so DR covariance that handleTwist
     // accumulated during the GICP computation is preserved.
@@ -471,6 +476,13 @@ ScanOutcome LidarOdometry::processScan(
     // node. This preserves a good submap across the seam and bounds how much a
     // failure poisons the graph; sub-min leaves are discarded as before.
     if (failure_reset_requested) {
+        // Seam repair: re-register the current scan against the retained last-good
+        // frame to recover the drift dead-reckoned over the failure window. The
+        // result corrects the graph edge only; the anchor placement and the odom
+        // output are untouched so /lidar_odom stays continuous.
+        const std::optional<SeamRepair> repair = trySeamRepair();
+        const SeamRepair* repair_ptr = repair ? &*repair : nullptr;
+
         const double leaf_travel = (reset_travel_ref_.inverse() * leaf_extent_pose_)
                                        .translation().head<2>().norm();
         const bool make_seam =
@@ -482,13 +494,14 @@ ScanOutcome LidarOdometry::processScan(
             // makeNodeAndReset rebuilds the anchor (resetAnchor with FAILURE) and
             // runs its own profiler frame, so finalize the odom profiler first.
             flush_odom_prof();
-            out.node_request =
-                makeNodeAndReset(scan_stamp, cloud_base, /*failure_triggered=*/true);
+            out.node_request = makeNodeAndReset(
+                scan_stamp, cloud_base, /*failure_triggered=*/true, repair_ptr);
         } else {
             // Sub-min content: discard the leaf and rebuild the anchor (legacy
             // behavior). The profile_scope lands in the still-active odom frame.
+            // The corrected origin still carries into the next node's edge.
             profile_scope("anchor_reset");
-            resetAnchor(scan_stamp, cloud_base, AnchorReason::FAILURE);
+            resetAnchor(scan_stamp, cloud_base, AnchorReason::FAILURE, repair_ptr);
         }
 
         expirePoseBuffer(scan_stamp - rclcpp::Duration::from_seconds(1.0));
@@ -677,6 +690,9 @@ bool LidarOdometry::processLidarOdometry(
     }
     diag_.current.n_ds = preprocessed->size();
 
+    // Retained for a potential seam repair at a failure reset on this scan.
+    last_preprocessed_frame_ = preprocessed;
+
     // Snapshot the DR pose at the scan stamp and the gate covariance together under
     // dr_mutex_; the lock is released before GICP runs.
     const DrAtScan dr_snap = snapshotDrAtScan(stamp);
@@ -772,6 +788,9 @@ bool LidarOdometry::processLidarOdometry(
     last_scan_registered_ = passed;
     if (passed) {
         updateOdomStateOnSuccess(gicp, cov_anchor, sigma_dr_gate_snap, stamp, out);
+        // Retain the frame at its verified pose as the seam-repair target.
+        last_good_frame_  = preprocessed;
+        T_odom_last_good_ = last_lidar_odom_pose_;
     } else if (updateOdomStateOnFailure(gicp, T_init, stamp)) {
         // Consecutive-failure limit hit: request an anchor failure-reset. The rebuild
         // is deferred to processScan, which first decides whether the accumulated
@@ -875,6 +894,76 @@ bool LidarOdometry::updateOdomStateOnFailure(const RegistrationResult& gicp,
     return false;
 }
 
+std::optional<LidarOdometry::SeamRepair> LidarOdometry::trySeamRepair() {
+    if (!cfg_.odom.seam_repair || !has_lidar_odom_cov_ ||
+        !last_good_frame_ || !last_preprocessed_frame_) {
+        return std::nullopt;
+    }
+    profile_scope("seam_repair");
+    diag_.current.seam_repair = 1;  // attempted; upgraded to 2 on success
+
+    // Targets built from the retained last-good frame in its own base frame. The
+    // per-scan two-stage fallback already retried against the (older) anchor map
+    // and failed; the last-good frame is spatially closer to the current scan.
+    const auto fine_map = lidar_utils::buildGicpMap(
+        *last_good_frame_, cfg_.odom.anchor_cell_size);
+    const auto coarse_map = lidar_utils::buildGicpMap(
+        *last_good_frame_, cfg_.odom.coarse_cell_size);
+
+    // DR-extrapolated current pose expressed in the last-good frame. Its error is
+    // the drift accumulated since the last success, matching the sigma_dr_gate_
+    // window used by the Mahalanobis gate below.
+    const Eigen::Isometry3d T_init =
+        T_odom_last_good_.inverse() * last_lidar_odom_pose_;
+
+    small_gicp::RegistrationSetting fine_setting;
+    fine_setting.type = small_gicp::RegistrationSetting::VGICP;
+    fine_setting.max_correspondence_distance = cfg_.odom.gicp_max_correspondence;
+    fine_setting.max_iterations = cfg_.odom.max_iter;
+
+    small_gicp::RegistrationSetting coarse_setting;
+    coarse_setting.type = small_gicp::RegistrationSetting::VGICP;
+    coarse_setting.max_correspondence_distance = cfg_.odom.coarse_corr_dist;
+    coarse_setting.max_iterations = cfg_.odom.coarse_max_iter;
+
+    const auto result = lidar_utils::registerCoarseToFine(
+        coarse_map.get(), *fine_map, *last_preprocessed_frame_, T_init,
+        coarse_setting, fine_setting,
+        cfg_.slam.odom_min_inlier_percent, cfg_.slam.odom_min_inlier_percent);
+    if (!result) {
+        HB_INFO(logger_, "Seam repair registration failed; keeping DR seam edge.");
+        return std::nullopt;
+    }
+
+    const OdomGateResult gate = evaluateOdomGate(*result, T_init, sigmaDrGate());
+    if (!gate.passed) {
+        HB_INFO(logger_, "Seam repair rejected by quality gate {} "
+                "(inlier %: {:.1f}, cond: {:.1f}, mahal D^2: {:.1f}).",
+                gate.gate_failed, result->inlier_percent, gate.condition, gate.mahal_d2);
+        return std::nullopt;
+    }
+
+    SeamRepair repair;
+    repair.T_odom_corrected = T_odom_last_good_ * result->T_target_source;
+    if (!cfg_.general.mode_3d) {
+        repair.T_odom_corrected = lidar_utils::flatten2d(repair.T_odom_corrected);
+    }
+    repair.cov_anchor = gate.cov_anchor;
+
+    const Eigen::Isometry3d correction =
+        last_lidar_odom_pose_.inverse() * repair.T_odom_corrected;
+    repair.corr_t = correction.translation().norm();
+    repair.corr_r = Eigen::AngleAxisd(correction.linear()).angle();
+
+    diag_.current.seam_repair = 2;
+    diag_.current.seam_corr_t = repair.corr_t;
+    diag_.current.seam_corr_r = repair.corr_r;
+    HB_INFO(logger_, "Seam repair recovered {:.3f} m, {:.3f} rad of failure-window "
+            "drift (inlier %: {:.1f}).", repair.corr_t, repair.corr_r,
+            result->inlier_percent);
+    return repair;
+}
+
 void LidarOdometry::buildAnchorMap(const small_gicp::PointCloud& cloud_base,
                                    const Eigen::Isometry3d& T_place)
 {
@@ -928,7 +1017,8 @@ void LidarOdometry::refreshAnchorInPlace(const small_gicp::PointCloud::Ptr& clou
 small_gicp::PointCloud::Ptr LidarOdometry::resetAnchor(
     const rclcpp::Time& scan_stamp,
     const small_gicp::PointCloud::Ptr& cloud_base,
-    AnchorReason reason)
+    AnchorReason reason,
+    const SeamRepair* repair)
 {
     // Track the new anchor's lifetime and cause for diagnostics.
     anchor_age_    = 0;
@@ -938,6 +1028,11 @@ small_gicp::PointCloud::Ptr LidarOdometry::resetAnchor(
     // always current: GICP result on success, or best estimate (last GICP + DR delta)
     // on failure. These are worker-private, so no lock is needed here.
     T_odom_anchor_ = last_lidar_odom_pose_;
+
+    // The corrected origin feeds only the next node's edge delta; the odom-frame
+    // origin above is what keeps /lidar_odom continuous.
+    T_odom_anchor_corrected_ = repair ? repair->T_odom_corrected : T_odom_anchor_;
+    anchor_origin_repaired_  = repair != nullptr;
 
     // Re-express the dead-reckoning state into the new anchor frame (re-base the pose
     // buffer and T_anchor_dr_ through the scan-time DR pose and zero the covariances,
@@ -951,6 +1046,7 @@ small_gicp::PointCloud::Ptr LidarOdometry::resetAnchor(
 
     has_lidar_odom_cov_         = false;
     last_lidar_odom_cov_anchor_ = Info6d::Zero();
+    last_good_frame_.reset();  // belongs to the period that just ended
     current_leaf_map_           = lidar_utils::makeVoxelMap(
         cfg_.slam.map_voxel_size, cfg_.slam.frame_voxel_size * cfg_.slam.frame_voxel_size);
     anchor_gicp_map_.reset();
@@ -987,7 +1083,8 @@ small_gicp::PointCloud::Ptr LidarOdometry::resetAnchor(
 
 std::optional<NodeCreateRequest> LidarOdometry::makeNodeAndReset(
     const rclcpp::Time& scan_stamp,
-    const small_gicp::PointCloud::Ptr& cloud_base, bool failure_triggered)
+    const small_gicp::PointCloud::Ptr& cloud_base, bool failure_triggered,
+    const SeamRepair* repair)
 {
     if (!current_leaf_map_ || current_leaf_map_->flat_voxels.empty()) {
         HB_WARN(logger_, "Skipping node creation: leaf map is empty.");
@@ -995,23 +1092,48 @@ std::optional<NodeCreateRequest> LidarOdometry::makeNodeAndReset(
     }
 
     NodeCreateRequest req;
-    req.T_odom_anchor     = T_odom_anchor_;
-    req.leaf_travel       = (reset_travel_ref_.inverse() * leaf_extent_pose_)
-                                .translation().head<2>().norm();
+    req.T_odom_anchor          = T_odom_anchor_;
+    req.T_odom_anchor_for_edge = T_odom_anchor_corrected_;
+    req.seam_repaired          = anchor_origin_repaired_;
+    req.leaf_travel            = (reset_travel_ref_.inverse() * leaf_extent_pose_)
+                                     .translation().head<2>().norm();
 
     // Covariance + provenance for this node's outgoing odometry edge. sigma_dr_ is
     // snapshotted before the resetAnchor() below zeroes it; the rest is worker-private.
     const Info6d sigma_dr_snapshot = sigmaDr();
-    req.edge_cov       = has_lidar_odom_cov_ ? last_lidar_odom_cov_anchor_ : sigma_dr_snapshot;
-    req.edge_from_gicp = has_lidar_odom_cov_;
-    req.leaf_map       = std::move(current_leaf_map_);  // fresh one allocated in resetAnchor
+    if (failure_triggered && has_lidar_odom_cov_) {
+        if (repair) {
+            // The outgoing edge delta ends at the repair-corrected origin: compose
+            // the last-success covariance with the repair covariance rotated from
+            // the last-good frame into this node's (anchor) frame.
+            const Eigen::Matrix3d R =
+                (T_odom_anchor_.inverse() * T_odom_last_good_).linear();
+            Info6d J = Info6d::Zero();
+            J.block<3, 3>(0, 0) = R;
+            J.block<3, 3>(3, 3) = R;
+            req.edge_cov = last_lidar_odom_cov_anchor_ +
+                           J * repair->cov_anchor * J.transpose();
+        } else {
+            // No repair: the edge delta ends at the DR-extrapolated origin, so the
+            // last-success covariance must widen by the DR uncertainty accumulated
+            // over the failure window (sigma_dr_gate_ spans exactly that window).
+            req.edge_cov = last_lidar_odom_cov_anchor_ + sigmaDrGate();
+        }
+        req.edge_from_gicp = true;
+    } else {
+        req.edge_cov       = has_lidar_odom_cov_ ? last_lidar_odom_cov_anchor_
+                                                 : sigma_dr_snapshot;
+        req.edge_from_gicp = has_lidar_odom_cov_;
+    }
+    req.leaf_map = std::move(current_leaf_map_);  // fresh one allocated in resetAnchor
 
     // Immediately rebuild the worker-private anchor so GICP resumes on the next scan,
     // then re-base the last-node travel reference. No graph lock involved.
     profile::push();
     profile_scope("anchor_reset");
     resetAnchor(scan_stamp, cloud_base,
-                failure_triggered ? AnchorReason::FAILURE : AnchorReason::NODE);
+                failure_triggered ? AnchorReason::FAILURE : AnchorReason::NODE,
+                repair);
     node_travel_ref_ = T_odom_anchor_;
     profile::pop();
     profile::finalize();

@@ -56,6 +56,15 @@ namespace gicp_slam {
 struct NodeCreateRequest {
     VoxelMap::Ptr     leaf_map;          // finalized accumulator (moved from worker)
     Eigen::Isometry3d T_odom_anchor;     // odom-frame anchor origin of this node
+
+    // Origin to use for this node's incoming odometry edge delta. Equals
+    // T_odom_anchor except when a seam repair corrected the origin at the failure
+    // reset that started this node's period: the edge then uses the repaired
+    // origin, while the node pose and map->odom recovery keep the continuous
+    // odom-frame origin so the correction lands in map->odom.
+    Eigen::Isometry3d T_odom_anchor_for_edge = Eigen::Isometry3d::Identity();
+    bool              seam_repaired  = false;  // T_odom_anchor_for_edge was repaired
+
     Info6d            edge_cov;          // covariance for this node's outgoing odom edge
     bool              edge_from_gicp = false;  // provenance of edge_cov (GICP vs DR)
     double            leaf_travel = 0.0;  // non-smeared leaf travel (diagnostics)
@@ -173,6 +182,16 @@ private:
         Info6d            sigma_dr_gate = Info6d::Zero();
     };
 
+    // Result of a successful seam-repair registration at a failure reset: the
+    // current scan registered against the retained last-good frame, recovering
+    // the drift dead-reckoned over the failure window.
+    struct SeamRepair {
+        Eigen::Isometry3d T_odom_corrected;  // corrected current pose, odom frame
+        Info6d            cov_anchor;        // repair GICP covariance, last-good frame
+        double            corr_t = 0.0;      // correction vs DR pose [m]
+        double            corr_r = 0.0;      // correction vs DR pose [rad]
+    };
+
     // Outcome of evaluating the lidar-odometry quality gates against one GICP
     // registration result. Pure function of the result and the inputs.
     struct OdomGateResult {
@@ -194,6 +213,7 @@ private:
     std::optional<rclcpp::Time> poseBufferLatestStamp() const;
     void expirePoseBuffer(const rclcpp::Time& cutoff);
     void reexpressAnchorFrame(const rclcpp::Time& scan_stamp);
+    Info6d sigmaDrGate() const;  // snapshot of sigma_dr_gate_ under dr_mutex_
 
     // --- Registration / anchor / node-creation helpers (worker-private state) ---
 
@@ -216,18 +236,30 @@ private:
                         const Eigen::Isometry3d& T_place = Eigen::Isometry3d::Identity());
     void refreshAnchorInPlace(const small_gicp::PointCloud::Ptr& cloud_base);
 
+    // Failure-reset seam repair: register the current scan against the retained
+    // last-good frame (coarse+fine, DR initial guess, normal odom quality gates)
+    // to recover the drift accumulated over the failure window. Corrects the
+    // graph edge only; the odom output and anchor placement stay continuous.
+    // Returns nullopt when disabled, no frame is retained, or the gates fail.
+    std::optional<SeamRepair> trySeamRepair();
+
     // Reset the anchor (origin <- current odom pose, DR re-expressed, leaf reseeded,
     // anchor map rebuilt). Returns the pre-voxelized seed frame, which the caller
-    // uses to populate a provisional-node request on bootstrap.
+    // uses to populate a provisional-node request on bootstrap. repair, when set,
+    // supplies the seam-corrected origin recorded for the next node's edge.
     small_gicp::PointCloud::Ptr resetAnchor(const rclcpp::Time& scan_stamp,
                                             const small_gicp::PointCloud::Ptr& cloud_base,
-                                            AnchorReason reason);
+                                            AnchorReason reason,
+                                            const SeamRepair* repair = nullptr);
 
     // Snapshot the current leaf into a NodeCreateRequest, then reset the anchor and
     // re-base the last-node travel reference. Returns nullopt if the leaf is empty.
+    // repair, when set, provides the edge covariance for the failure-triggered node
+    // and is forwarded to resetAnchor for the corrected-origin carry.
     std::optional<NodeCreateRequest> makeNodeAndReset(
         const rclcpp::Time& scan_stamp,
-        const small_gicp::PointCloud::Ptr& cloud_base, bool failure_triggered);
+        const small_gicp::PointCloud::Ptr& cloud_base, bool failure_triggered,
+        const SeamRepair* repair = nullptr);
 
     const GicpSlamParams&    cfg_;
     DiagnosticsLog&          diag_;
@@ -282,6 +314,21 @@ private:
     // used for the inter-node lidar odom edge.
     Info6d last_lidar_odom_cov_anchor_ = Info6d::Zero();
     bool   has_lidar_odom_cov_         = false;
+
+    // Seam-repair state. last_good_frame_ is the most recent preprocessed frame
+    // that passed the odometry quality gates, with its odom-frame pose; valid iff
+    // has_lidar_odom_cov_. last_preprocessed_frame_ is the current scan's
+    // preprocessed cloud, retained so a failure reset can reuse it as the repair
+    // source without re-preprocessing.
+    small_gicp::PointCloud::Ptr last_good_frame_;
+    Eigen::Isometry3d           T_odom_last_good_ = Eigen::Isometry3d::Identity();
+    small_gicp::PointCloud::Ptr last_preprocessed_frame_;
+
+    // Corrected odom-frame origin of the current anchor period: equals
+    // T_odom_anchor_ unless the reset that started this period was seam-repaired.
+    // Emitted as T_odom_anchor_for_edge in the next node request.
+    Eigen::Isometry3d T_odom_anchor_corrected_ = Eigen::Isometry3d::Identity();
+    bool              anchor_origin_repaired_  = false;
 
     // Anchor lifetime diagnostics and failure tracking.
     size_t anchor_age_           = 0;

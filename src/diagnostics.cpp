@@ -50,7 +50,8 @@ void DiagnosticsLog::openCsv(const std::string& path, const rclcpp::Logger& logg
     csv_ << "stamp,scan_dt_ms,drops,n_in,n_ds,t_gicp_ms,t_odom_ms,converged,iters,"
             "num_inliers,inlier_pct,cond,buf_lag_ms,lookup_miss,innov_t,innov_r,"
             "innov_x,innov_y,innov_yaw,dr_delta_t,dr_delta_r,mahal_d2,mahal_thr,passed,"
-            "gate_failed,fallback,consec_fail,anchor_reset,anchor_age,anchor_reason,"
+            "gate_failed,fallback,consec_fail,anchor_reset,seam_repair,seam_corr_t,"
+            "seam_corr_r,anchor_age,anchor_reason,"
             "mo_x,mo_y,mo_yaw,init_state,prov_x,prov_y,prov_yaw,lc_rejected,"
             "reloc_cands,reloc_attempt,reloc_success,t_odom_cpu_ms,dr_wait_ms\n";
     csv_.flush();
@@ -74,6 +75,8 @@ void DiagnosticsLog::writeCsvRow(const rclcpp::Time& stamp, double scan_dt_ms,
          << (current.passed ? 1 : 0) << ',' << current.gate_failed << ','
          << current.fallback << ',' << current.consec_fail << ','
          << (current.anchor_reset ? 1 : 0) << ','
+         << current.seam_repair << ','
+         << current.seam_corr_t << ',' << current.seam_corr_r << ','
          << current.anchor_age << ',' << current.anchor_reason << ','
          << current.mo_x << ',' << current.mo_y << ',' << current.mo_yaw << ','
          << current.init_state << ','

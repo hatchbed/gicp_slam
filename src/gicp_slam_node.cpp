@@ -344,7 +344,7 @@ void GicpSlamNode::odomThreadFunc() {
         // Drop scans until the first twist establishes the dead-reckoning frame.
         if (!odom_->ready()) {
             HB_WARN_THROTTLE(this, get_clock(), 5000,
-                             "Waiting for twist — dropping point cloud.");
+                             "Waiting for twist -- dropping point cloud.");
             continue;
         }
 
@@ -615,7 +615,12 @@ GicpSlamNode::OdomEdgeDiag GicpSlamNode::createOdomEdge(
     const Eigen::Isometry3d& prev_anchor_odom, const NodeCreateRequest& req) {
     OdomEdgeDiag diag;
     if (has_prev && has_prev_node_lidar_odom_) {
-        const Eigen::Isometry3d edge_delta = prev_anchor_odom.inverse() * req.T_odom_anchor;
+        // The for-edge origin equals T_odom_anchor except across a repaired seam,
+        // where it is the corrected origin: the edge then constrains the node at
+        // the recovered pose while the raw odom-frame origin (used for node
+        // placement and map->odom recovery) keeps /lidar_odom continuous.
+        const Eigen::Isometry3d edge_delta =
+            prev_anchor_odom.inverse() * req.T_odom_anchor_for_edge;
         Pose6d delta = lidar_utils::isometryToPose(edge_delta);
         if (!cfg_.general.mode_3d) {
             delta = lidar_utils::flatten2d(delta);
@@ -643,6 +648,15 @@ GicpSlamNode::OdomEdgeDiag GicpSlamNode::createOdomEdge(
         // a drift seam the live subgraph cannot internally correct.
         HB_DEBUG(this, "Odometry edge {} -> {} ({})", prev_id, new_id,
                 prev_node_lidar_odom_from_gicp_ ? "GICP" : "DR-fallback");
+
+        if (req.seam_repaired) {
+            const Eigen::Isometry3d correction =
+                req.T_odom_anchor.inverse() * req.T_odom_anchor_for_edge;
+            HB_INFO(this, "Odometry edge {} -> {} uses seam-repaired origin "
+                    "(correction {:.3f} m, {:.3f} rad).", prev_id, new_id,
+                    correction.translation().norm(),
+                    Eigen::AngleAxisd(correction.linear()).angle());
+        }
     }
 
     prev_node_lidar_odom_cov_       = req.edge_cov;
