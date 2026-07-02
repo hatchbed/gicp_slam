@@ -36,6 +36,7 @@
 #include <memory>
 #include <mutex>
 #include <optional>
+#include <deque>
 #include <queue>
 #include <string>
 #include <thread>
@@ -177,8 +178,10 @@ private:
                                        const Eigen::Isometry3d& T_odom_anchor);
 
     // Background loop closure thread. Dequeues (node_id, source_cloud) work
-    // items, snapshots candidate data under graph_mutex_, runs GICP without the
-    // lock, then re-acquires graph_mutex_ to write results.
+    // items, alternating strictly between the oldest (front) and newest (back)
+    // end of lc_queue_; sentinel and evicted-node pops do not consume a turn.
+    // Snapshots candidate data under graph_mutex_, runs GICP without the lock,
+    // then re-acquires graph_mutex_ to write results.
     void lcThreadFunc();
 
     // Candidate snapshot for one loop closure GICP attempt.
@@ -511,11 +514,17 @@ private:
     // Sentinel node ID pushed to lc_queue_ to wake the LC thread without new work.
     static constexpr uint64_t LC_WAKEUP_SENTINEL = std::numeric_limits<uint64_t>::max();
 
-    // Work queue fed by createNewNode() and drained by lcThreadFunc().
+    // Work deque fed by createNewNode() (push_back, so node ids increase from
+    // front to back) and drained by lcThreadFunc(), which alternates popping the
+    // oldest (front) and newest (back) items. The newest node yields the freshest
+    // map->odom correction when it closes; the oldest has the least accumulated
+    // drift in its initial guess, and each of its successes improves the guesses
+    // of everything still queued. The FOUND requeue batch-inserts at the front
+    // (oldest nodes in flight), preserving the ordering invariant.
     // Each item is (new_node_id, preprocessed_source_cloud).
     std::mutex              lc_mutex_;
     std::condition_variable lc_cv_;
-    std::queue<std::pair<uint64_t, small_gicp::PointCloud::Ptr>> lc_queue_;
+    std::deque<std::pair<uint64_t, small_gicp::PointCloud::Ptr>> lc_queue_;
     std::atomic<bool>       lc_running_{false};
     // Cumulative count of loop closures blocked by the consistency gate
     // (loopClosureCorrectionOk). Incremented on the LC thread, sampled into the
@@ -543,11 +552,15 @@ private:
     // Initialization background thread
     // -------------------------------------------------------------------------
 
-    // Work queue fed by createNewNode() while init_state_ is SEARCHING or PARTIAL.
+    // Work deque fed by createNewNode() (push_back) while init_state_ is
+    // SEARCHING or PARTIAL. The worker pops the newest item (back): BEV-NCC
+    // relocalization is a global search that needs no initial guess from prior
+    // results, so the freshest scan at the robot's current location is always
+    // the most valuable. Older entries are reached only if the thread catches up.
     // Each item is (live_node_id, preprocessed_source_cloud).
     std::mutex              init_mutex_;
     std::condition_variable init_cv_;
-    std::queue<std::pair<uint64_t, small_gicp::PointCloud::Ptr>> init_queue_;
+    std::deque<std::pair<uint64_t, small_gicp::PointCloud::Ptr>> init_queue_;
     std::atomic<bool>       init_running_{false};
     std::thread             init_thread_;
 

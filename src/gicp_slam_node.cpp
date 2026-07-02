@@ -594,14 +594,14 @@ void GicpSlamNode::writeNode(NodeCreateRequest& req) {
     // post-optimization node poses when computing initial GICP guesses.
     {
         std::lock_guard<std::mutex> lock(lc_mutex_);
-        lc_queue_.emplace(new_id, source_cloud);
+        lc_queue_.emplace_back(new_id, source_cloud);
     }
     lc_cv_.notify_one();
 
     // Enqueue for initialization if we haven't found our place yet
     if (init_state_ == InitState::SEARCHING || init_state_ == InitState::PARTIAL) {
         std::lock_guard<std::mutex> lock(init_mutex_);
-        init_queue_.emplace(new_id, source_cloud);
+        init_queue_.emplace_back(new_id, source_cloud);
         init_cv_.notify_one();
     }
 
@@ -772,7 +772,7 @@ void GicpSlamNode::createStartupProvisionalNode(
     // Enqueue for background initialization thread
     {
         std::lock_guard<std::mutex> lock(init_mutex_);
-        init_queue_.emplace(new_id, source_cloud);
+        init_queue_.emplace_back(new_id, source_cloud);
         init_cv_.notify_one();
     }
 }
@@ -802,6 +802,11 @@ void GicpSlamNode::lcThreadFunc() {
     applyBackgroundScheduling("LC", cfg_.reloc.lc_thread_nice);
     size_t lc_batch_count = 0;
 
+    // Strict 1-and-1 alternation between the oldest (front) and newest (back)
+    // queued node. Flipped only after a real work item is processed, so sentinel
+    // wakeups and evicted-node skips do not consume a turn.
+    bool pop_oldest = true;
+
     while (true) {
         uint64_t new_id;
         small_gicp::PointCloud::Ptr source;
@@ -817,9 +822,14 @@ void GicpSlamNode::lcThreadFunc() {
                 HB_INFO(this, "Exiting processing loop ...");
                 return;
             }
-            new_id = lc_queue_.front().first;
-            source = std::move(lc_queue_.front().second);
-            lc_queue_.pop();
+            auto& item = pop_oldest ? lc_queue_.front() : lc_queue_.back();
+            new_id = item.first;
+            source = std::move(item.second);
+            if (pop_oldest) {
+                lc_queue_.pop_front();
+            } else {
+                lc_queue_.pop_back();
+            }
         }
 
         bool do_publish_heavy = publish_heavy_pending_.exchange(false);
@@ -839,6 +849,8 @@ void GicpSlamNode::lcThreadFunc() {
         {
             profile_scope("graph_snapshot");
             std::lock_guard<std::mutex> lock(graph_mutex_);
+            // Covers both the wakeup sentinel and nodes evicted by
+            // trimTempNodes since enqueue; neither consumes an alternation turn.
             if (!graph_->hasNode(new_id)) {
                 profile::pop();
                 profile::finalize();
@@ -868,6 +880,9 @@ void GicpSlamNode::lcThreadFunc() {
             }
         }
 
+        // A real work item was dequeued and will complete; consume this turn.
+        pop_oldest = !pop_oldest;
+
         do_publish_heavy = publish_heavy_pending_.exchange(false);
 
         // Run coarse+fine GICP on all candidates and batch-optimize if any edge added.
@@ -880,6 +895,17 @@ void GicpSlamNode::lcThreadFunc() {
             graph_->optimize(cfg_.slam.ceres_max_iterations);
             updateMapOdomTf();
             publishGraphMarkers(now());
+
+            // A fresh closure can make the oldest extended-window temp nodes
+            // evictable (the chain now reaches the static map without them).
+            // Trim here instead of waiting for the next node creation so their
+            // queued LC items degrade to cheap hasNode-miss skips.
+            const InitState init_state = init_state_;
+            if (graph_->isLocalizationOnly() &&
+                init_state != InitState::SEARCHING &&
+                init_state != InitState::PARTIAL) {
+                graph_->trimTempNodes(cfg_.slam.max_temp_nodes, /*strict=*/false);
+            }
         }
 
         if (do_publish_heavy) {
@@ -1050,9 +1076,13 @@ void GicpSlamNode::initThreadFunc() {
             // the recovery sweep rather than exiting the thread.
             if (!init_running_ && init_queue_.empty()) break;
 
-            live_id = init_queue_.front().first;
-            live_cloud = std::move(init_queue_.front().second);
-            init_queue_.pop();
+            // Newest-first: the BEV search is global (no initial guess from
+            // prior results), so the freshest scan at the robot's current
+            // location always carries the most information. Older entries are
+            // reached only when the thread catches up.
+            live_id = init_queue_.back().first;
+            live_cloud = std::move(init_queue_.back().second);
+            init_queue_.pop_back();
             queue_depth_after_pop = init_queue_.size();
         }
 
@@ -1062,7 +1092,8 @@ void GicpSlamNode::initThreadFunc() {
         // failure mode). A growing queue_depth_after_pop confirms the backlog.
         const auto t_item_start = std::chrono::steady_clock::now();
         if (queue_depth_after_pop > 0) {
-            HB_WARN(this, "Init thread behind: {} node(s) queued behind node {}.",
+            HB_WARN(this, "Init thread behind: {} older node(s) still queued "
+                    "after taking newest node {}.",
                     queue_depth_after_pop, live_id);
         }
 
@@ -1160,7 +1191,12 @@ void GicpSlamNode::initThreadFunc() {
 
             if (found.applied) {
                 // Re-queue pre-FOUND live nodes outside the graph lock so cloud
-                // extraction doesn't block the main thread.
+                // extraction doesn't block the main thread. The batch (sorted
+                // ascending by applyFoundTransition) is inserted at the front of
+                // the deque in one lock hold: these are the oldest nodes in
+                // flight, so front insertion keeps the deque ordered oldest-first
+                // even if the graph writer pushed newer nodes concurrently.
+                std::vector<std::pair<uint64_t, small_gicp::PointCloud::Ptr>> batch;
                 for (uint64_t id : found.requeue) {
                     VoxelMap::Ptr leaf_map;
                     {
@@ -1172,10 +1208,13 @@ void GicpSlamNode::initThreadFunc() {
                     auto cloud = lidar_utils::extractSourceCloud(
                         *leaf_map, cfg_.slam.map_knn);
                     if (!cloud) continue;
-                    {
-                        std::lock_guard<std::mutex> g(lc_mutex_);
-                        lc_queue_.emplace(id, std::move(cloud));
-                    }
+                    batch.emplace_back(id, std::move(cloud));
+                }
+                if (!batch.empty()) {
+                    std::lock_guard<std::mutex> g(lc_mutex_);
+                    lc_queue_.insert(lc_queue_.begin(),
+                                     std::make_move_iterator(batch.begin()),
+                                     std::make_move_iterator(batch.end()));
                     lc_cv_.notify_one();
                 }
                 break;  // global localization done; proceed to the recovery sweep
@@ -1188,7 +1227,7 @@ void GicpSlamNode::initThreadFunc() {
                 publish_heavy_pending_ = true;
                 {
                     std::lock_guard<std::mutex> lock(lc_mutex_);
-                    lc_queue_.emplace(LC_WAKEUP_SENTINEL, nullptr);
+                    lc_queue_.emplace_back(LC_WAKEUP_SENTINEL, nullptr);
                 }
                 lc_cv_.notify_one();
             }
@@ -1358,6 +1397,8 @@ GicpSlamNode::FoundResult GicpSlamNode::applyFoundTransition(
             result.requeue.push_back(id);
         }
     }
+    // nodes() is unordered; the LC deque relies on oldest-first insertion order.
+    std::sort(result.requeue.begin(), result.requeue.end());
 
     HB_INFO(this, "Global localization FOUND! Anchored live graph to map "
             "node {}. Re-queuing {} pre-FOUND live nodes for LC.",
@@ -1796,7 +1837,7 @@ void GicpSlamNode::checkPubTimeout() {
 
         {
             std::lock_guard<std::mutex> lock(lc_mutex_);
-            lc_queue_.emplace(LC_WAKEUP_SENTINEL, nullptr);
+            lc_queue_.emplace_back(LC_WAKEUP_SENTINEL, nullptr);
         }
         lc_cv_.notify_one();
     }
