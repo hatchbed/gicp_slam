@@ -5,7 +5,7 @@
   <description>GICP based SLAM targeting multi-plane lidar.</description>
 
   <maintainer email="marcalban@hatchbed.com">Marc Alban</maintainer>
-  <license>BSD</license>
+  <license>BSD-3-Clause</license>
 
   <buildtool_depend>ament_cmake</buildtool_depend>
 
@@ -16,7 +16,7 @@
   <depend>hdf5</depend>
   <depend>hatchbed_common</depend>
   <depend>libceres-dev</depend>
-  <depend>libtbb-dev</depend>
+  <depend>tbb</depend>
   <depend>nav_msgs</depend>
   <depend>rclcpp</depend>
   <depend>rclcpp_components</depend>
