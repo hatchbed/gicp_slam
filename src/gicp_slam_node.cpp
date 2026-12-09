@@ -118,8 +118,11 @@ void GicpSlamNode::onInit() {
 
     const auto tf_period_ms =
         std::chrono::milliseconds(static_cast<int>(1000.0 / cfg_.general.tf_publish_rate));
-    tf_timer_ = create_wall_timer(
-        tf_period_ms, [this]() { broadcastMapOdomTf(); });
+    // ROS-time timer so the broadcast period tracks the (possibly slower than real time)
+    // simulation clock, consistent with the ROS-time stamps it publishes.
+    tf_timer_ = rclcpp::create_timer(
+        this, get_clock(), rclcpp::Duration(tf_period_ms),
+        [this]() { broadcastMapOdomTf(); });
 
     pub_timer_ = create_wall_timer(
         tf_period_ms, std::bind(&GicpSlamNode::checkPubTimeout, this));
@@ -1818,15 +1821,45 @@ void GicpSlamNode::updateMapOdomTf(std::optional<Eigen::Isometry3d> new_provisio
 }
 
 void GicpSlamNode::broadcastMapOdomTf(bool future_stamp) {
+    using SteadyClock = std::chrono::steady_clock;
+    const auto t_enter = SteadyClock::now();
     std::lock_guard<std::mutex> lock(tf_mutex_);
+    const auto t_locked = SteadyClock::now();
 
-    const rclcpp::Duration period =
-        rclcpp::Duration::from_seconds(1.0 / cfg_.general.tf_publish_rate);
     geometry_msgs::msg::TransformStamped ts = tf2::eigenToTransform(T_map_odom_);
-    ts.header.stamp    = future_stamp ? now() + period * 1.5 : now();
+    ts.header.stamp = future_stamp
+        ? now() + rclcpp::Duration::from_seconds(cfg_.general.tf_future_tolerance)
+        : now();
     ts.header.frame_id = cfg_.general.map_frame;
     ts.child_frame_id  = cfg_.general.odom_frame;
     tf_broadcaster_->sendTransform(ts);
+    const auto t_sent = SteadyClock::now();
+
+    if (!future_stamp) {
+        return;
+    }
+
+    // Periodic path only: flag anything that could make map->odom reach consumers late.
+    // Warnings are rate limited to one per second.
+    const double lock_wait_ms =
+        std::chrono::duration<double, std::milli>(t_locked - t_enter).count();
+    const double send_ms =
+        std::chrono::duration<double, std::milli>(t_sent - t_locked).count();
+    const rclcpp::Time ros_now = now();
+    const double ros_gap_s =
+        last_tf_tick_ros_.nanoseconds() > 0 ? (ros_now - last_tf_tick_ros_).seconds() : 0.0;
+    last_tf_tick_ros_ = ros_now;
+
+    const double expected_gap_s = 1.0 / cfg_.general.tf_publish_rate;
+    const bool late = ros_gap_s > 3.0 * expected_gap_s;
+    if ((late || lock_wait_ms > 50.0 || send_ms > 50.0) &&
+        t_sent - last_tf_warn_wall_ > std::chrono::seconds(1)) {
+        last_tf_warn_wall_ = t_sent;
+        HB_WARN(this,
+                "map->odom broadcast slow: ros gap {:.3f}s (expected {:.3f}s), "
+                "lock wait {:.1f}ms, sendTransform {:.1f}ms.",
+                ros_gap_s, expected_gap_s, lock_wait_ms, send_ms);
+    }
 }
 
 void GicpSlamNode::checkPubTimeout() {

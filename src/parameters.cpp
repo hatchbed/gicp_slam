@@ -120,6 +120,12 @@ void GicpSlamParams::declareGeneralParams(hatchbed_common::ParamHandler& params)
     params.param(&general.tf_publish_rate, "tf_publish_rate", 10.0,
                  "Rate [Hz] at which the map->odom TF is broadcast")
                  .min(1.0).max(200.0).declare();
+    params.param(&general.tf_future_tolerance, "tf_future_tolerance", 0.5,
+                 "How far ahead [s] the periodic map->odom TF is stamped. Lets consumers "
+                 "look up the transform at the newest odom time even if a broadcast is "
+                 "delayed by executor or CPU starvation. Keep it above the longest "
+                 "expected gap between broadcasts.")
+                 .min(0.0).max(5.0).declare();
     params.param(&general.compute_threads, "compute_threads", 4,
                  "Max threads for TBB parallel compute (preprocessing, registration, BEV). "
                  "Distinct from the fixed-role coordination threads (odom, graph, LC, recovery).")

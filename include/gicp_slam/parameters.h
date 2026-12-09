@@ -61,6 +61,7 @@ public:
         double      node_min_travel_distance = 1.0;
         double      node_travel_angle        = 0.5;
         double      tf_publish_rate          = 10.0;
+        double      tf_future_tolerance      = 0.5;
         bool        leaf_require_registration = true;
         int         compute_threads          = 4;
     };

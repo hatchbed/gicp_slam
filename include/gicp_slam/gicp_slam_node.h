@@ -503,6 +503,12 @@ private:
     std::mutex graph_mutex_;
     std::mutex tf_mutex_;
 
+    // Diagnostics for the periodic map->odom broadcast (guarded by tf_mutex_).
+    // Used to tell executor/lock starvation, a blocking publish, and late timer
+    // firing apart when downstream consumers report stale map->odom.
+    rclcpp::Time last_tf_tick_ros_{0, 0, RCL_ROS_TIME};
+    std::chrono::steady_clock::time_point last_tf_warn_wall_{};
+
     // Serializes visualization publishing and gates it by graph version so a stale
     // snapshot (built from an older graph) is never published after a newer one.
     // last_pub_*_ver_ are the highest graph versions yet published on each channel;
